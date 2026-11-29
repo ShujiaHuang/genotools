@@ -213,6 +213,7 @@ def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> Tuple[float, floa
     else:
         lower = _beta_ppf(alpha / 2, k, n - k + 1)
         upper = _beta_ppf(1 - alpha / 2, k + 1, n - k)
+        
     return (lower, upper, "two_sided")
 
 
