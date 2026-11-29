@@ -98,6 +98,7 @@ VEP IMPACT=HIGH 指变异对蛋白的预测影响(截短、移码、剪接位点
 """
 import argparse
 import csv
+import math
 import re
 import sys
 from pathlib import Path
@@ -105,10 +106,114 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pysam
 
+try:
+    from scipy.stats import beta as _scipy_beta
+except ImportError:
+    _scipy_beta = None
+
 AlleleKey = Tuple[str, int, str, str]  # (chrom_no_chr, pos, ref_upper, alt_upper)
 RegionSpec = Tuple[str, int, int, Optional[str]]  # (chrom_with_chr, 1based_start, 1based_end, gene_filter)
 CLINVAR_ID_FIELDS = ("CLNVI", "CLNVAR_ID", "CLNVARID", "CLNVID", "CLNDN_ID", "CLNVAR")
 BENIGN_TERMS = {"benign", "likely_benign", "benign/likely_benign"}
+
+
+# ---------------------------------------------------------------------------
+# Clopper–Pearson exact binomial confidence interval
+# ---------------------------------------------------------------------------
+
+def _betainc_cf(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta I_x(a,b) via continued fraction (Lentz)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    # Use symmetry relation for numerical stability
+    if x > (a + 1.0) / (a + b + 2.0):
+        return 1.0 - _betainc_cf(b, a, 1.0 - x)
+
+    lbeta = math.lgamma(a) + math.lgamma(b) - math.lgamma(a + b)
+    front = math.exp(a * math.log(x) + b * math.log(1.0 - x) - lbeta) / a
+
+    # Modified Lentz's continued fraction
+    tiny = 1e-30
+    f = 1.0 + tiny
+    c = f
+    d = 1.0 - (a + b) * x / (a + 1.0)
+    if abs(d) < tiny:
+        d = tiny
+    d = 1.0 / d
+    f = d
+    for m in range(1, 200):
+        # even step
+        numerator = m * (b - m) * x / ((a + 2.0 * m - 1.0) * (a + 2.0 * m))
+        d = 1.0 + numerator * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + numerator / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        f *= d * c
+        # odd step
+        numerator = -(a + m) * (a + b + m) * x / ((a + 2.0 * m) * (a + 2.0 * m + 1.0))
+        d = 1.0 + numerator * d
+        if abs(d) < tiny:
+            d = tiny
+        c = 1.0 + numerator / c
+        if abs(c) < tiny:
+            c = tiny
+        d = 1.0 / d
+        delta = d * c
+        f *= delta
+        if abs(delta - 1.0) < 1e-12:
+            break
+    return front * f
+
+
+def _beta_ppf(q: float, a: float, b: float) -> float:
+    """Inverse regularized incomplete beta (quantile) via bisection."""
+    if q <= 0.0:
+        return 0.0
+    if q >= 1.0:
+        return 1.0
+    lo, hi = 0.0, 1.0
+    for _ in range(100):
+        mid = (lo + hi) * 0.5
+        if _betainc_cf(a, b, mid) < q:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) * 0.5
+
+
+def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> Tuple[float, float, str]:
+    """Clopper–Pearson exact binomial CI.
+
+    Returns (lower, upper, ci_type).
+    - k == 0: one-sided 95% upper limit, lower = 0.
+    - k > 0: two-sided exact CI via Beta quantiles.
+    - n == 0: undefined, returns (0, 1, 'undefined').
+    """
+    if n <= 0:
+        return (0.0, 1.0, "undefined")
+    if k == 0:
+        upper = 1.0 - alpha ** (1.0 / n)
+        return (0.0, upper, "one_sided_upper")
+    if k >= n:
+        # All successes: lower = Beta(alpha/2; n, 1), upper = 1
+        if _scipy_beta is not None:
+            lower = float(_scipy_beta.ppf(alpha / 2, n, 1))
+        else:
+            lower = _beta_ppf(alpha / 2, n, 1)
+        return (lower, 1.0, "two_sided")
+    # General case: 0 < k < n
+    if _scipy_beta is not None:
+        lower = float(_scipy_beta.ppf(alpha / 2, k, n - k + 1))
+        upper = float(_scipy_beta.ppf(1 - alpha / 2, k + 1, n - k))
+    else:
+        lower = _beta_ppf(alpha / 2, k, n - k + 1)
+        upper = _beta_ppf(1 - alpha / 2, k + 1, n - k)
+    return (lower, upper, "two_sided")
 
 
 def parse_args() -> argparse.Namespace:
@@ -118,6 +223,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("-o", "--output", required=True, type=Path, help="Output variant-level summary TSV.")
     p.add_argument("-s", "--samples", type=str, default=None, help="Sample list file (1 ID/line) or comma-separated IDs.")
     p.add_argument("--carriers-out", type=Path, default=None, help="Optional sample-level carrier details TSV.")
+    p.add_argument("--summary-out", type=Path, default=None, help="Optional tier-level aggregate summary TSV with Clopper-Pearson 95%% CI.")
 
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--sites-file", type=Path, help="TSV/CSV file with columns: chrom,pos,ref,alt[,variant_id,hgvsc,hgvsp,phenotype_group].")
@@ -277,7 +383,7 @@ def parse_vep(rec: pysam.VariantRecord, alt_idx: int, fields: List[str], target_
     for ann in hits:
         if ann.get("CANONICAL") == "YES":
             return ann
-    return hits if hits else {}
+    return hits[0] if hits else {}
 
 
 def extract_clinvar_id(ann: Dict[str, str]) -> str:
@@ -581,7 +687,8 @@ def main() -> None:
         "phenotype_group", "vcf_pos", "vcf_alleles", "found_in_vep", "found_in_gt",
         "total_samples", "called_samples", "call_rate", "het_carriers",
         "hom_alt_carriers", "hemi_carriers", "total_carriers", "carrier_rate",
-        "carrier_rate_pct", "alt_ac", "total_an", "cohort_af", "vep_hgvsc",
+        "carrier_rate_pct", "ci95_lower", "ci95_upper", "ci95_pct_range", "ci_type",
+        "alt_ac", "total_an", "cohort_af", "vep_hgvsc",
         "vep_hgvsp", "vep_consequence", "vep_impact", "vep_clin_sig", "vep_external_af",
     ]
     with args.output.open("w", newline="", encoding="utf-8") as fh:
@@ -594,6 +701,7 @@ def main() -> None:
             tot_c = st["het"] + st["hom"] + st["hemi"]
             crate = tot_c / called if called else 0.0
             af = st["ac"] / st["an"] if st["an"] else 0.0
+            ci_lo, ci_hi, ci_type = clopper_pearson_ci(tot_c, called)
             w.writerow({
                 "gene": st["gene"], 
                 "variant_id": vid, 
@@ -615,6 +723,10 @@ def main() -> None:
                 "total_carriers": tot_c,
                 "carrier_rate": f"{crate:.6f}", 
                 "carrier_rate_pct": f"{crate * 100:.4f}%",
+                "ci95_lower": f"{ci_lo:.6f}",
+                "ci95_upper": f"{ci_hi:.6f}",
+                "ci95_pct_range": f"{ci_lo * 100:.4f}%-{ci_hi * 100:.4f}%",
+                "ci_type": ci_type,
                 "alt_ac": st["ac"], 
                 "total_an": st["an"], 
                 "cohort_af": f"{af:.6f}",
@@ -637,11 +749,72 @@ def main() -> None:
             cw.writeheader()
             cw.writerows(carrier_rows)
 
-    print(f"[DONE] Total unique carriers: {len(uniq_carriers)}/{n_samples} ({len(uniq_carriers)/n_samples*100:.4f}%)")
+    # --- Tier-level aggregate summary ---
+    tier_carriers = {
+        "TIER1_CLINVAR": tier1_carriers,
+        "TIER2_HIGH_IMPACT_PLOF": tier2_carriers,
+        "ALL_ANNOTATED": all_annotated_carriers,
+    }
+    if args.sites_file:
+        tier_carriers = {"USER_SITE": uniq_carriers}
+
+    # Count variants per tier
+    tier_variant_counts: Dict[str, int] = {}
+    for t in target_list:
+        tier_variant_counts[t["variant_tier"]] = tier_variant_counts.get(t["variant_tier"], 0) + 1
+
+    summary_rows: List[Dict[str, str]] = []
+    for tier_name, carriers in tier_carriers.items():
+        k = len(carriers)
+        rate = k / n_samples if n_samples else 0.0
+        ci_lo, ci_hi, ci_type = clopper_pearson_ci(k, n_samples)
+        summary_rows.append({
+            "tier": tier_name,
+            "n_variants": str(tier_variant_counts.get(tier_name, 0)),
+            "n_samples": str(n_samples),
+            "unique_carriers": str(k),
+            "carrier_rate": f"{rate:.6f}",
+            "carrier_rate_pct": f"{rate * 100:.4f}%",
+            "ci95_lower": f"{ci_lo:.6f}",
+            "ci95_upper": f"{ci_hi:.6f}",
+            "ci95_pct_range": f"{ci_lo * 100:.4f}%-{ci_hi * 100:.4f}%",
+            "ci_type": ci_type,
+        })
+    # Overall row
+    k_all = len(uniq_carriers)
+    rate_all = k_all / n_samples if n_samples else 0.0
+    ci_lo_all, ci_hi_all, ci_type_all = clopper_pearson_ci(k_all, n_samples)
+    summary_rows.append({
+        "tier": "ALL",
+        "n_variants": str(len(target_list)),
+        "n_samples": str(n_samples),
+        "unique_carriers": str(k_all),
+        "carrier_rate": f"{rate_all:.6f}",
+        "carrier_rate_pct": f"{rate_all * 100:.4f}%",
+        "ci95_lower": f"{ci_lo_all:.6f}",
+        "ci95_upper": f"{ci_hi_all:.6f}",
+        "ci95_pct_range": f"{ci_lo_all * 100:.4f}%-{ci_hi_all * 100:.4f}%",
+        "ci_type": ci_type_all,
+    })
+
+    if args.summary_out:
+        args.summary_out.parent.mkdir(parents=True, exist_ok=True)
+        s_cols = [
+            "tier", "n_variants", "n_samples", "unique_carriers", "carrier_rate",
+            "carrier_rate_pct", "ci95_lower", "ci95_upper", "ci95_pct_range", "ci_type",
+        ]
+        with args.summary_out.open("w", newline="", encoding="utf-8") as sfh:
+            sw = csv.DictWriter(sfh, fieldnames=s_cols, delimiter="\t")
+            sw.writeheader()
+            sw.writerows(summary_rows)
+
+    # --- Terminal summary with CI ---
+    print(f"[DONE] Total unique carriers: {k_all}/{n_samples} "
+          f"({rate_all * 100:.4f}%, 95% CI: {ci_lo_all * 100:.4f}%-{ci_hi_all * 100:.4f}%)")
     if not args.sites_file:
-        print(f"       Tier 1 (ClinVar) carriers: {len(tier1_carriers)}/{n_samples} ({len(tier1_carriers)/n_samples*100:.4f}%)")
-        print(f"       Tier 2 (HIGH impact pLoF) carriers: {len(tier2_carriers)}/{n_samples} ({len(tier2_carriers)/n_samples*100:.4f}%)")
-        print(f"       Other annotated carriers: {len(all_annotated_carriers)}/{n_samples} ({len(all_annotated_carriers)/n_samples*100:.4f}%)")
+        for row in summary_rows[:-1]:  # exclude ALL row
+            print(f"       {row['tier']}: {row['unique_carriers']}/{n_samples} "
+                  f"({row['carrier_rate_pct']}, 95% CI: {row['ci95_pct_range']})")
 
 
 if __name__ == "__main__":
