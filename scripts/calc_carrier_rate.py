@@ -213,7 +213,7 @@ def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> Tuple[float, floa
     else:
         lower = _beta_ppf(alpha / 2, k, n - k + 1)
         upper = _beta_ppf(1 - alpha / 2, k + 1, n - k)
-        
+
     return (lower, upper, "two_sided")
 
 
@@ -655,7 +655,8 @@ def main() -> None:
                             tier2_carriers.add(s)
                         elif tgt["variant_tier"] == "ALL_ANNOTATED":
                             all_annotated_carriers.add(s)
-                        if ploidy == 1:
+
+                        if ploidy == 1:  # HEMI（半合子），一般来说是男性 X/Y 染色体非假常染色体区（PAR），GT 写作 1 而非 0/1，ploidy=1
                             zyg = "HEMI"
                             st["hemi"] += 1
                         elif copies == ploidy:
@@ -664,6 +665,7 @@ def main() -> None:
                         else:
                             zyg = "HET"
                             st["het"] += 1
+                            
                         carrier_rows.append({
                             "sample_id": s, 
                             "gene": st["gene"], 
