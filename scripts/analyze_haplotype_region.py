@@ -8,8 +8,8 @@ The analysis is done in four stages:
   1) Read every biallelic variant inside --region from the phased reference panel,
      vectorise the 2N phased haplotypes into a binary matrix, compute the exact
      pairwise r2 matrix, and keep the largest connected component above
-     --r2-thresh as the core haplotype tag-SNP set.
-  2) Score every reference/NIPT haplotype by its tag-SNP dosage, then classify
+     --r2-thresh as the core haplotype tag-variant set.
+  2) Score every reference/NIPT haplotype by its tag-variant dosage, then classify
      complete carriers (score >= 0.80) into HET/HOM and count likely ancestral
      recombinants (0.20 <= score < 0.80).
   3) Compare reference and NIPT allele frequencies, and compute the unbiased
@@ -41,7 +41,7 @@ python analyze_haplotype_region.py \
     -o haplotype_region
 
 Outputs (all prefixed by -o/--out-prefix):
-  .haplotype_tag_snps.tsv   tag-SNP coordinates, reference/NIPT/1KGP AF and mean r2
+  .haplotype_tag_variants.tsv   tag-variant coordinates, reference/NIPT/1KGP AF and mean r2
   .fst_summary.tsv          Hudson FST for the tag set and the region-wide union
   .Figure1_LD_FST.pdf         gene model, LD heatmap, cross-cohort frequencies
   .Figure2_Concordance.pdf    AF concordance and imputation recovery curves
@@ -80,6 +80,24 @@ RECOVERY_BINS = ((1, 1, "1"), (2, 5, "2-5"), (6, 15, "6-15"),
 
 VariantKey = Tuple[str, int, str, str]  # (chrom lower-cased, pos, ref, alt)
 GeneExon = Tuple[int, int, str]        # (1-based inclusive start, end, label)
+
+# Colour-blind-safe palette shared by every figure. The hues follow Paul Tol's
+# qualitative schemes; the module keeps only blue / red / green plus a neutral
+# grey, which stay distinguishable under protanopia and deuteranopia (worst-case
+# CIE76 dE 21.6) and keep one meaning across panels:
+#   red    captured tag-variant set (Figures 1A, 2A and 3), NIPT/comparator cohort,
+#          thresholds
+#   blue   region-wide union, variants at/above the AF cutoff, reference cohort
+#   green  carriers and other "passed" categories
+#   grey   de-emphasised or uninformative data (below-cutoff points, 1KGP rows)
+COLOUR_PRIMARY = "#4477AA"
+COLOUR_ACCENT = "#CC6677"
+COLOUR_PASS = "#228833"
+COLOUR_GREY = "#BBBBBB"
+COLOUR_MUTED = "#7F7F7F"
+COLOUR_TEXT = "#4D4D4D"
+COLOUR_GRID = "#E5E5E5"
+COLOUR_LINK = "#B0B0B0"
 
 
 @dataclass
@@ -168,18 +186,21 @@ def parse_args() -> argparse.Namespace:
                         help="Optional phased 1KGP VCF/BCF restricted to --region.")
     parser.add_argument("--kgp-panel", type=Path, default=None,
                         help="Optional 1KGP sample/population table with sample and super_pop columns.")
+    parser.add_argument("--no-fst-ci", action="store_true",
+                        help="Omit the 95%% jackknife confidence intervals from Figure 3; the "
+                             "intervals are still written to the FST table.")
     parser.add_argument("--region", default=DEFAULT_REGION,
                         help=f"1-based inclusive target region (default: {DEFAULT_REGION}).")
     parser.add_argument("--gene-model", type=Path, default=None,
                         help="Optional BED file with exon intervals (0-based half-open) drawn "
                              "in Figure 1A; rows on other contigs are ignored.")
     parser.add_argument("--min-ac", type=int, default=20,
-                        help="Minimum reference-panel allele count for candidate tag SNPs "
+                        help="Minimum reference-panel allele count for candidate tag variants "
                              "(default: 20; also marks the imputation AF cutoff in Figure 2).")
     parser.add_argument("--max-ac", type=int, default=45,
-                        help="Maximum reference-panel allele count for candidate tag SNPs (default: 45).")
+                        help="Maximum reference-panel allele count for candidate tag variants (default: 45).")
     parser.add_argument("--r2-thresh", type=float, default=0.80,
-                        help="Pairwise r2 threshold defining the tag-SNP graph edges (default: 0.80).")
+                        help="Pairwise r2 threshold defining the tag-variant graph edges (default: 0.80).")
     parser.add_argument("-o", "--out-prefix", required=True, type=Path,
                         help="Output prefix for the TSV tables and PDF figures.")
 
@@ -400,14 +421,14 @@ def load_ref_panel(path: Path, chrom: str, start: int, end: int,
             n_unphased += unphased
             candidate_infos.append(info)
             candidate_rows.append(row)
+            
     vcf.close()
 
     if not variants:
         sys.exit(f"[ERROR] No biallelic variants found in {contig}:{start}-{end} of "
                  f"{path}; check that --region uses the same contig name as the VCF header.")
 
-    matrix = (np.vstack(candidate_rows) if candidate_rows
-              else np.zeros((0, 2 * n_samples), dtype=np.int8))
+    matrix = np.vstack(candidate_rows) if candidate_rows else np.zeros((0, 2 * n_samples), dtype=np.int8)
     cohort = CohortData("reference", n_samples, variants, n_unphased)
     log(f"Reference panel: {n_samples:,} samples, {len(variants):,} biallelic variants in "
         f"{contig}:{start}-{end}; {len(candidate_infos):,} candidates with "
@@ -477,7 +498,7 @@ def largest_connected_component(r2: np.ndarray, infos: Sequence[VariantInfo],
 
 
 def carrier_stats(tag_haplotypes: np.ndarray) -> CarrierStats:
-    """Classify sample haplotypes by their dosage over the tag-SNP set."""
+    """Classify sample haplotypes by their dosage over the tag-variant set."""
     n_haplotypes = tag_haplotypes.shape[1]
     if tag_haplotypes.shape[0] == 0 or n_haplotypes == 0:
         return CarrierStats(0, 0, 0, 0, 0, 0, 0.0, 0.0)
@@ -504,7 +525,7 @@ def carrier_stats(tag_haplotypes: np.ndarray) -> CarrierStats:
 
 
 def log_carrier_stats(label: str, stats: CarrierStats, n_tags: int) -> None:
-    log(f"{label}: scored {n_tags} tag SNPs; {stats.n_complete:,}/{stats.n_haplotypes:,} "
+    log(f"{label}: scored {n_tags} tag variants; {stats.n_complete:,}/{stats.n_haplotypes:,} "
         f"haplotypes are complete carriers ({stats.n_hom:,} HOM, {stats.n_het:,} HET; "
         f"{stats.n_carrier_samples:,} carrier samples); {stats.n_partial:,} potential "
         f"recombinant haplotype(s); haplotype frequency {stats.hap_frequency * 100:.3f}%.")
@@ -574,7 +595,7 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
 def load_nipt_panel(path: Path, chrom: str, start: int, end: int,
                     keep_samples: Optional[List[str]],
                     tag_keys: Sequence[VariantKey]) -> Tuple[CohortData, np.ndarray, int]:
-    """Read the NIPT cohort, subset QC-passing samples and score tag-SNP haplotypes."""
+    """Read the NIPT cohort, subset QC-passing samples and score tag-variant haplotypes."""
     vcf = open_variant_file(path, "NIPT VCF")
     if keep_samples is not None:
         available = set(vcf.header.samples)
@@ -617,9 +638,9 @@ def load_nipt_panel(path: Path, chrom: str, start: int, end: int,
 
     cohort = CohortData("NIPT", n_samples, variants, n_unphased)
     log(f"NIPT cohort: {n_samples:,} samples after subsetting, {len(variants):,} biallelic "
-        f"variants in {contig}:{start}-{end}; {n_tag_found}/{len(tag_keys)} tag SNPs found.")
+        f"variants in {contig}:{start}-{end}; {n_tag_found}/{len(tag_keys)} tag variants found.")
     if n_unphased:
-        warn(f"NIPT cohort: {n_unphased:,} tag-SNP genotypes are unphased; "
+        warn(f"NIPT cohort: {n_unphased:,} tag-variant genotypes are unphased; "
              f"their allele order is taken as stored in the VCF.")
     return cohort, tag_haplotypes, n_tag_found
 
@@ -725,7 +746,7 @@ def _jackknife_fst(numerator: np.ndarray, denominator: np.ndarray) -> Tuple[floa
     """Leave-one-variant-out jackknife SE and normal-approximation 95% CI.
 
     Variants are assumed to be roughly independent. Strong LD among the usable
-    sites (for example a tag set of perfectly linked SNPs) makes this SE a lower
+    sites (for example a tag set of perfectly linked variants) makes this SE a lower
     bound on the sampling error, not a calibrated interval.
     """
     length = numerator.size
@@ -857,31 +878,65 @@ def write_fst_table(path: Path, rows: Sequence[Dict[str, object]]) -> None:
             writer.writerow(output)
 
 
+def _label_left_edge(ax, renderer):
+    """Left edge (display units) of the y-axis label, or None when it has none."""
+    if not ax.get_ylabel():
+        return None
+    return float(ax.yaxis.label.get_window_extent(renderer).x0)
+
+
+def _panel_letter(ax, letter: str, left_px: float) -> None:
+    """Write a bold, upright, lowercase panel letter above the axes.
+
+    Nature Portfolio and Springer Nature both ask for 8-pt bold lowercase
+    letters (a, b, c). The letter hangs from the left edge of the panel's
+    y-axis label rather than from the axes frame, so it marks the start of
+    the whole panel (labels, ticks and data). ``left_px`` is passed in display
+    coordinates so several panels can share one vertical line.
+    """
+    letter_x = float(ax.transAxes.inverted().transform((left_px, 0.0))[0])
+    ax.annotate(letter, xy=(letter_x, 1.0), xycoords="axes fraction",
+                xytext=(0, 6), textcoords="offset points",
+                fontsize=8, fontweight="bold", ha="left", va="bottom",
+                color=COLOUR_TEXT, annotation_clip=False)
+
+
 def _panel_gene(ax, tag_infos: Sequence[VariantInfo], exons: Sequence[GeneExon],
                 region_start: int, region_end: int, chrom: str) -> None:
-    """Panel A: optional gene model with tag-SNP positions."""
-    ax.hlines(0.0, region_start, region_end, color="#222222", lw=1.6, zorder=2)
+    """Panel A: optional gene model with tag-variant positions."""
+    ax.hlines(0.0, region_start, region_end, color=COLOUR_TEXT, lw=1.6, zorder=2)
     if exons:
         # Short exons are invisible at 100-kb scale, so each box is widened around
         # its true centre to stay legible in the schematic.
         min_width = max((region_end - region_start + 1) * 0.006, 1.0)
+        # Labels share one baseline. Exons closer together than one label width
+        # (PTEN E4/E5 are 65 bp apart) are nudged sideways and tied back to
+        # their box with a short leader line instead of floating to a second row.
+        min_gap = (region_end - region_start + 1) * 0.022
+        previous_x: Optional[float] = None
         for exon_start, exon_end, label in exons:
+            centre = (exon_start + exon_end) / 2.0
             width = max(exon_end - exon_start + 1, min_width)
-            left = (exon_start + exon_end) / 2.0 - width / 2.0
-            ax.add_patch(Rectangle((left, -0.16), width, 0.32,
-                                   facecolor="#1f4e79", edgecolor="none", zorder=3))
-            ax.text((exon_start + exon_end) / 2.0, -0.30, label,
-                    ha="center", va="top", fontsize=6.5, color="#1f4e79")
-        ax.text(region_end, -0.52, "Exon boxes widened to a minimum visible width",
-                ha="right", va="bottom", fontsize=5.8, color="#777777")
+            ax.add_patch(Rectangle((centre - width / 2.0, -0.16), width, 0.32,
+                                   facecolor=COLOUR_MUTED, edgecolor="none", zorder=3))
+            label_x = centre if previous_x is None else max(centre, previous_x + min_gap)
+            if abs(label_x - centre) > 1.0:
+                ax.plot([centre, label_x], [-0.18, -0.27], color=COLOUR_MUTED,
+                        lw=0.5, solid_capstyle="butt", clip_on=False, zorder=2)
+            ax.text(label_x, -0.30, label, ha="center", va="top", fontsize=5.8,
+                    color=COLOUR_MUTED)
+            previous_x = label_x
 
     positions = np.asarray([info.pos for info in tag_infos], dtype=np.float64)
     if positions.size:
-        ax.vlines(positions, 0.22, 0.96, color="#c0392b", lw=1.0, zorder=2)
-        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c="#c0392b",
+        # Tag variants keep the accent hue of Figures 2A and 3. The span moves
+        # here from the old panel title, which journals leave to the caption.
+        span = int(positions.max() - positions.min() + 1)
+        ax.vlines(positions, 0.22, 0.96, color=COLOUR_ACCENT, lw=1.0, zorder=2)
+        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT,
                    edgecolors="none", zorder=3)
-        ax.text(region_start, 1.10, f"Tag SNPs (n={positions.size})", color="#c0392b",
-                fontsize=6.5, ha="left", va="bottom")
+        ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {span:,} bp)",
+                color=COLOUR_ACCENT, fontsize=6.5, ha="left", va="bottom")
 
     ax.set_xlim(region_start - 500, region_end + 500)
     # Without a gene model there is nothing below the baseline, so drop the
@@ -893,49 +948,52 @@ def _panel_gene(ax, tag_infos: Sequence[VariantInfo], exons: Sequence[GeneExon],
         
     ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value / 1e6:.3f}"))
     ax.set_xlabel(f"{chrom} position (Mb, GRCh38)")
-    span = (max(info.pos for info in tag_infos) - min(info.pos for info in tag_infos) + 1
-            if tag_infos else 0)
-    ax.set_title(f"A  {'Gene model and ' if exons else ''}{len(tag_infos)} captured tag SNPs "
-                 f"(span {span:,} bp)", loc="left", fontsize=9, fontweight="bold")
 
 
 def _panel_ld(ax, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray) -> None:
-    """Panel B: lower-triangle LD r2 heatmap of the captured tag-SNP set."""
+    """Panel B: lower-triangle LD r2 heatmap of the captured tag-variant set."""
     n_tags = len(tag_infos)
     if n_tags == 0:
-        ax.text(0.5, 0.5, "No tag SNPs captured", ha="center", va="center",
+        ax.text(0.5, 0.5, "No tag variants captured", ha="center", va="center",
                 transform=ax.transAxes)
         ax.set_axis_off()
         return
+    
     data = np.array(tag_r2, dtype=np.float64, copy=True)
     mask = np.triu(np.ones_like(data, dtype=bool), k=1) | ~np.isfinite(data)
     masked = np.ma.array(data, mask=mask)
+    # "auto" rather than "equal": a forced square would leave the heatmap
+    # shorter than panel C and break the shared top edge of the row.
     image = ax.imshow(masked, cmap="magma", vmin=0.0, vmax=1.0, origin="upper",
-                      interpolation="nearest", aspect="equal")
+                      interpolation="nearest", aspect="auto")
     colorbar = ax.figure.colorbar(image, ax=ax, fraction=0.046, pad=0.03)
-    colorbar.set_label("Pairwise LD r²", fontsize=8)
+    colorbar.set_label("Pairwise LD r²", fontsize=7)
     colorbar.ax.tick_params(labelsize=7)
 
-    step = max(1, int(np.ceil(n_tags / 8.0)))
-    ticks = list(range(0, n_tags, step))
-    if ticks[-1] != n_tags - 1:
-        ticks.append(n_tags - 1)
+    # Evenly spread a fixed number of ticks: appending the last index to a
+    # regular grid leaves the final two labels only a hair apart at 183 mm.
+    ticks = np.unique(np.round(np.linspace(0, n_tags - 1, min(n_tags, 6))).astype(int)).tolist()
+        
     labels = [f"{tag_infos[index].pos / 1e6:.3f}" for index in ticks]
     ax.set_xticks(ticks)
     ax.set_yticks(ticks)
     ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=6.5)
     ax.set_yticklabels(labels, fontsize=6.5)
-    ax.set_xlabel("Tag SNP position (Mb)", fontsize=8)
-    ax.set_ylabel("Tag SNP position (Mb)", fontsize=8)
-    ax.set_title("B  Captured haplotype LD block", loc="left", fontsize=9, fontweight="bold")
+    ax.set_xlabel("Tag variant position (Mb)", fontsize=7)
+    ax.set_ylabel("Tag variant position (Mb)", fontsize=7)
+    
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
 
 
 def _panel_frequency(ax, n_ref: int, n_nipt: int, ref_values: Sequence[float],
                      nipt_values: Sequence[Optional[float]],
                      pops: Sequence[str], pop_values: Dict[str, Sequence[Optional[float]]],
                      pop_samples: Dict[str, int], fst_tag: Dict[str, float]) -> None:
-    """Panel C: mean tag-SNP AF in the reference, NIPT and 1KGP cohorts."""
-    categories = [f"Reference\n(N={n_ref:,})", f"NIPT\n(N={n_nipt:,})"]
+    """Panel C: mean tag-variant AF in the reference, NIPT and 1KGP cohorts."""
+    # Every cohort gets three lines so the tick labels share one baseline: name,
+    # sample count and, for the 1KGP populations, the Fst against the reference.
+    categories = [f"BIGCS\nn={n_ref:,}\n", f"NIPT\nn={n_nipt:,}\n"]
     means: List[float] = []
     errors: List[float] = []
     ref_mean, ref_sem = mean_sem(ref_values)
@@ -947,14 +1005,17 @@ def _panel_frequency(ax, n_ref: int, n_nipt: int, ref_values: Sequence[float],
     for pop in pops:
         mean, sem = mean_sem(pop_values.get(pop, ()))
         fst = fst_tag.get(pop, float("nan"))
-        fst_label = f"\nFst={fst:.3f}" if np.isfinite(fst) else ""
-        categories.append(f"1KGP {pop}\n(N={pop_samples.get(pop, 0):,}){fst_label}")
+        # This panel never shows an interval, so a negative estimate would read as a
+        # real deficit; it is displayed as zero and stays raw in the tables.
+        fst_label = _format_fst(fst, floor_zero=True) if np.isfinite(fst) else "NA"
+        categories.append(f"{pop}\nn={pop_samples.get(pop, 0):,}\n{fst_label}")
         means.append(mean)
         errors.append(sem)
 
     x_positions = np.arange(len(categories))
-    palette = ["#2c7fb8", "#e6550d"] + [plt.get_cmap("tab10")(index)
-                                         for index in range(2, 2 + len(pops))]
+    # Blue and red identify the two study cohorts; the 1KGP rows stay grey
+    # because the x-axis labels, not the hue, carry their identity.
+    palette = [COLOUR_PRIMARY, COLOUR_ACCENT] + [COLOUR_GREY] * max(len(categories) - 2, 0)
     heights = np.asarray([0.0 if not np.isfinite(value) else value * 100.0 for value in means])
     yerr = np.asarray([0.0 if not np.isfinite(value) else value * 100.0 for value in errors])
     ax.bar(x_positions, heights, yerr=yerr, capsize=2.0, color=palette[:len(categories)],
@@ -965,20 +1026,18 @@ def _panel_frequency(ax, n_ref: int, n_nipt: int, ref_values: Sequence[float],
         if not np.isfinite(mean):
             ax.text(x_value, 0.02 * y_limit, "NA", ha="center", va="bottom", fontsize=6.5)
             continue
+        
         ax.text(x_value, height + error + 0.02 * y_limit, f"{mean * 100:.2f}",
                 ha="center", va="bottom", fontsize=6.5)
 
     ax.set_xticks(x_positions)
-    ax.set_xticklabels(categories, rotation=0, ha="center", fontsize=6.3)
-    ax.set_ylabel("Mean tag-SNP allele frequency (%)", fontsize=8)
+    ax.set_xticklabels(categories, rotation=0, ha="center", fontsize=5.6)
+    ax.set_ylabel("Mean tag-variant AF (%)", fontsize=7)
     ax.set_ylim(0, y_limit * 1.55)
-    ax.grid(axis="y", color="#e5e5e5", lw=0.6, zorder=0)
-    ax.set_axisbelow(True)
-    ax.set_title("C  Cross-cohort frequency and Fst", loc="left",
-                 fontsize=9, fontweight="bold")
-    ax.text(0.0, -0.34, "Fst: Hudson ratio-of-averages vs the reference panel "
-                        "(tag-SNP set).", transform=ax.transAxes,
-            fontsize=6.2, color="#555555")
+    # Nature asks for axis lines and tick marks but avoids background gridlines;
+    # the open frame (no top/right spine) follows the house plotting style.
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
 
 
 def plot_figure1(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray,
@@ -990,14 +1049,15 @@ def plot_figure1(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarra
                  exons: Sequence[GeneExon]) -> None:
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
-        "font.size": 8,
+        "font.size": 7,
         "axes.linewidth": 0.8,
         "pdf.fonttype": 42,
         "savefig.dpi": 300,
     })
-    figure = plt.figure(figsize=(12.5, 9.8))
-    grid = figure.add_gridspec(2, 2, height_ratios=(1.0, 2.35),
-                               width_ratios=(1.22, 1.0), hspace=0.42, wspace=0.30)
+    # Double-column width for Nature Portfolio journals: 183 mm.
+    figure = plt.figure(figsize=(7.2, 5.6))
+    grid = figure.add_gridspec(2, 2, height_ratios=(1.05, 2.35), width_ratios=(1.0, 1.2), 
+                               hspace=0.55, wspace=0.55)
     ax_a = figure.add_subplot(grid[0, :])
     ax_b = figure.add_subplot(grid[1, 0])
     ax_c = figure.add_subplot(grid[1, 1])
@@ -1007,9 +1067,21 @@ def plot_figure1(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarra
     _panel_frequency(ax_c, n_ref, n_nipt, ref_values, nipt_values, pops,
                      pop_values, pop_samples, fst_tag)
 
+    # Letters are added last because their anchor is the left edge of each
+    # y-axis label, which is only known after everything is laid out. Panel A
+    # has no y-axis label, so it borrows panel B's edge to stay in line.
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+    shared_left = _label_left_edge(ax_b, renderer)
+    for axis, letter in ((ax_a, "a"), (ax_b, "b"), (ax_c, "c")):
+        own_left = _label_left_edge(axis, renderer)
+        _panel_letter(axis, letter, own_left if own_left is not None else shared_left)
+
     figure.suptitle(f"{chrom}:{region_start:,}-{region_end:,} conserved haplotype, "
-                    f"LD block and cross-cohort allele frequencies", fontsize=12, y=0.98)
-    figure.savefig(path, bbox_inches="tight")
+                    f"LD block and cross-cohort allele frequencies", fontsize=7, y=0.98)
+    # Crop to the drawn content so the page has no empty margins; the trimmed
+    # page is still under the 183 mm double-column limit, so nothing is rescaled.
+    figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
     plt.close(figure)
 
 
@@ -1018,6 +1090,7 @@ def _pearson_r2(x: np.ndarray, y: np.ndarray) -> float:
         return float("nan")
     if float(np.std(x)) == 0.0 or float(np.std(y)) == 0.0:
         return float("nan")
+    
     return float(np.corrcoef(x, y)[0, 1] ** 2)
 
 
@@ -1027,12 +1100,16 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
                  region_label: str) -> None:
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
-        "font.size": 8,
+        "font.size": 7,
         "axes.linewidth": 0.8,
         "pdf.fonttype": 42,
         "savefig.dpi": 300,
     })
-    figure, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(13.0, 5.6))
+    # Double-column width for Nature Portfolio journals: 183 mm.
+    figure, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(7.2, 3.1))
+    # Without panel titles the axes can grow into the space the titles used to
+    # occupy; only the 8-pt letters and the suptitle need room above them.
+    figure.subplots_adjust(left=0.105, right=0.985, bottom=0.205, top=0.87, wspace=0.30)
     threshold_af = min_ac / (2.0 * n_ref) if n_ref > 0 else float("nan")
 
     # Panel A: reference versus NIPT allele frequency on log-log axes.
@@ -1045,34 +1122,36 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
         above = ref_af >= threshold_af
         tag_key_set = set(tag_keys)
         tag_mask = np.asarray([key in tag_key_set for key in shared_keys])
-        ax_a.scatter(ref_af[~above], nipt_af[~above], s=13, c="#bdbdbd", alpha=0.75,
+        ax_a.scatter(ref_af[~above], nipt_af[~above], s=13, c=COLOUR_GREY, alpha=0.75,
                      edgecolors="none", label="AF below cutoff")
-        ax_a.scatter(ref_af[above], nipt_af[above], s=15, c="#3182bd", alpha=0.85,
+        ax_a.scatter(ref_af[above], nipt_af[above], s=15, c=COLOUR_PRIMARY, alpha=0.85,
                      edgecolors="none", label="AF at/above cutoff")
         if np.any(tag_mask):
+            # The accent hue links the tag variants to the MAC threshold they were selected
+            # by; the diamond outline keeps them distinct from the blue points beneath.
             ax_a.scatter(ref_af[tag_mask], nipt_af[tag_mask], s=42, marker="D",
-                         facecolors="none", edgecolors="#e6550d", linewidths=1.1,
-                         label="Haplotype tag SNPs", zorder=5)
+                         facecolors="none", edgecolors=COLOUR_ACCENT, linewidths=1.1,
+                         label="Haplotype tag variants", zorder=5)
         lower = max(float(min(ref_af.min(), nipt_af.min())), 1e-6)
         upper = float(max(ref_af.max(), nipt_af.max()))
-        ax_a.plot([lower, upper], [lower, upper], ls="--", color="black", lw=0.9,
+        ax_a.plot([lower, upper], [lower, upper], ls="--", color=COLOUR_TEXT, lw=0.9,
                   label="y = x")
         r2_above = _pearson_r2(np.log10(ref_af[above]), np.log10(nipt_af[above]))
         r2_all = _pearson_r2(np.log10(ref_af), np.log10(nipt_af))
-        ax_a.axvline(threshold_af, color="#e6550d", ls=":", lw=1.0)
+        ax_a.axvline(threshold_af, color=COLOUR_ACCENT, ls=":", lw=1.0)
         if np.isfinite(threshold_af):
             ax_a.text(threshold_af * 1.06, lower * 1.5,
                       f"MAC={int(min_ac)} (AF={threshold_af * 100:.3f}%)",
-                      rotation=90, va="bottom", ha="left", fontsize=6.5,
-                      color="#e6550d")
+                      rotation=90, va="bottom", ha="left", fontsize=5.8,
+                      color=COLOUR_ACCENT)
             
         ax_a.text(0.03, 0.97,
                   f"Pearson R² = {r2_above:.4f} (AF ≥ cutoff)\n"
                   f"Pearson R² = {r2_all:.4f} (all shared)\n"
                   f"n = {len(shared_keys):,} shared variants (AF > 0 in both)",
-                  transform=ax_a.transAxes, va="top", ha="left", fontsize=6.8,
+                  transform=ax_a.transAxes, va="top", ha="left", fontsize=5.8,
                   bbox=dict(boxstyle="round,pad=0.35", facecolor="white",
-                            edgecolor="#cccccc", alpha=0.9))
+                            edgecolor=COLOUR_GRID, alpha=0.9))
         ax_a.set_xscale("log")
         ax_a.set_yscale("log")
         ax_a.set_xlim(lower * 0.8, upper * 1.25)
@@ -1082,9 +1161,9 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
                   transform=ax_a.transAxes)
     ax_a.set_xlabel("Reference panel allele frequency (log scale)")
     ax_a.set_ylabel("NIPT imputed allele frequency (log scale)")
-    ax_a.set_title("A  Reference vs NIPT allele-frequency concordance", loc="left",
-                   fontsize=9, fontweight="bold")
-    ax_a.legend(loc="lower right", fontsize=6.3, frameon=True)
+    for side in ("top", "right"):
+        ax_a.spines[side].set_visible(False)
+    ax_a.legend(loc="lower right", fontsize=5.8, frameon=True)
 
     # Panel B: imputation recovery by reference minor allele count.
     recovery_labels: List[str] = []
@@ -1114,7 +1193,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
 
     x_positions = np.arange(len(recovery_labels))
     bars = ax_b.bar(x_positions, np.asarray(recovery_rates) * 100.0,
-                    color="#41ab5d", edgecolor="white", linewidth=0.7, zorder=2)
+                    color=COLOUR_PASS, edgecolor="white", linewidth=0.7, zorder=2)
     
     for bar, (hits, total) in zip(bars, recovery_counts):
         ax_b.text(bar.get_x() + bar.get_width() / 2.0,
@@ -1126,55 +1205,98 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     ax_b.set_xlabel("Reference-panel minor allele count (MAC)")
     ax_b.set_ylabel("NIPT imputation recovery rate (%)")
     # Extra headroom keeps the overall-recovery annotation clear of the bar labels.
-    ax_b.set_ylim(0.0, 118.0)
-    ax_b.grid(axis="y", color="#e5e5e5", lw=0.6, zorder=0)
-    ax_b.set_axisbelow(True)
-    ax_b.set_title("B  Imputation recovery by reference MAC", loc="left",
-                   fontsize=9, fontweight="bold")
+    ax_b.set_ylim(0.0, 130.0)
+    # Background gridlines are on Nature's avoid list; ticks carry the values.
+    for side in ("top", "right"):
+        ax_b.spines[side].set_visible(False)
     
     if recovery_counts and sum(total for _, total in recovery_counts) > 0:
         overall_hits = sum(hits for hits, _ in recovery_counts)
         overall_total = sum(total for _, total in recovery_counts)
-        ax_b.text(0.98, 0.985,
+        ax_b.text(0.98, 0.97,
                   f"Overall {overall_hits}/{overall_total} ({overall_hits / overall_total * 100:.1f}%)",
                   transform=ax_b.transAxes, 
                   ha="right", 
                   va="top", 
                   fontsize=6.8,
                   bbox=dict(boxstyle="round,pad=0.3", facecolor="white",
-                            edgecolor="#cccccc", alpha=0.9))
+                            edgecolor=COLOUR_GRID, alpha=0.9))
+
+    # Letters go on last so each one can sit flush with its own y-axis label.
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+    for axis, letter in ((ax_a, "a"), (ax_b, "b")):
+        _panel_letter(axis, letter, _label_left_edge(axis, renderer))
 
     figure.suptitle(f"NIPT imputation concordance and recovery across {region_label}",
-                    fontsize=12, y=1.02)
-    figure.savefig(path, bbox_inches="tight")
+                    fontsize=7, y=0.985)
+    # Crop to the drawn content so the page has no empty margins (see figure 1).
+    figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
     plt.close(figure)
 
 
-def _format_fst(value: float) -> str:
+def _shown_fst(value: float, floor_zero: bool = False) -> float:
+    """Estimate as it should be read off a figure, optionally floored at zero.
+
+    A negative Hudson estimate says no more than "no more different than sampling
+    noise": the numerator of the ratio-of-averages has expectation zero when there
+    is no differentiation. Flooring it biases the estimate upward, so it is only
+    done where the interval that explains the minus sign is not on display;
+    fst_summary.tsv always keeps the raw estimate.
+    """
+    if floor_zero and np.isfinite(value):
+        return max(0.0, float(value))
+    return float(value)
+
+
+def _format_fst(value: float, floor_zero: bool = False) -> str:
     """Format an FST estimate at three decimals without a distracting negative zero."""
-    text = f"{value:.3f}"
+    text = f"{_shown_fst(value, floor_zero):.3f}"
     return "0.000" if text == "-0.000" else text
+
+
+def _sort_pops_by_fst(pops: Sequence[str],
+                      rows_by_pop: Dict[str, Dict[str, Dict[str, object]]]) -> List[str]:
+    """Order populations by region-wide FST, ascending, with NA estimates last.
+
+    The region-wide union is the more informative contrast, so it drives the sort;
+    ties fall back to the tag set and then to the population name so the row order
+    is deterministic. Populations without any FST row are dropped.
+    """
+    def value(pop: str, variant_set: str) -> float:
+        try:
+            number = float(rows_by_pop[pop].get(variant_set, {}).get("fst"))
+        except (TypeError, ValueError):
+            return float("inf")
+        return number if np.isfinite(number) else float("inf")
+
+    return sorted((pop for pop in pops if pop in rows_by_pop),
+                  key=lambda pop: (value(pop, "region_all"),
+                                   value(pop, "haplotype_tag_variants"), pop))
 
 
 def plot_fst_comparison(path: Path, pops: Sequence[str],
                         fst_rows: Sequence[Dict[str, object]],
-                        pop_samples: Dict[str, int], n_ref: int) -> None:
+                        pop_samples: Dict[str, int], n_ref: int,
+                        show_ci: bool = True) -> None:
     """Double-column Hudson FST comparison across 1KGP super-populations.
 
-    A dumbbell plot of the tag-SNP set against the region-wide union, with 95%
-    leave-one-variant-out jackknife CIs. The right text column carries the
-    estimate and the usable/total variant count, so the evidence behind each
-    point travels with the figure instead of a separate panel.
+    A dumbbell plot of the tag-variant set against the region-wide union. With
+    show_ci (the default) every estimate carries a 95% leave-one-variant-out
+    jackknife CI, and the right text column lists the interval next to the
+    estimate; without it only the point estimates are drawn and labelled.
     """
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
-        "font.size": 8,
+        "font.size": 7,
         "axes.linewidth": 0.8,
         "pdf.fonttype": 42,
         "savefig.dpi": 300,
     })
-    tag_colour = "#2166ac"
-    region_colour = "#b2182b"
+    # Tag variants keep the accent hue of Figures 1A and 2A; the region-wide union takes
+    # the primary hue so the two estimates stay distinguishable by colour and shape.
+    tag_colour = COLOUR_ACCENT
+    region_colour = COLOUR_PRIMARY
 
     rows_by_pop: Dict[str, Dict[str, Dict[str, object]]] = {}
     for row in fst_rows:
@@ -1182,7 +1304,8 @@ def plot_fst_comparison(path: Path, pops: Sequence[str],
         pop = comparison[len("REF_vs_"):] if comparison.startswith("REF_vs_") else comparison
         rows_by_pop.setdefault(pop, {})[str(row["variant_set"])] = row
     
-    visible_pops = [pop for pop in pops if pop in rows_by_pop]
+    # Rows run top to bottom in increasing region-wide FST.
+    visible_pops = _sort_pops_by_fst(pops, rows_by_pop)
     if not visible_pops:
         warn(f"No FST rows for {path}; the FST comparison figure is skipped.")
         return
@@ -1192,16 +1315,27 @@ def plot_fst_comparison(path: Path, pops: Sequence[str],
             float(rows_by_pop[pop][variant_set][field]) for pop in visible_pops
         ], dtype=np.float64)
 
-    tag_values = vector("haplotype_tag_snps", "fst")
+    tag_values = vector("haplotype_tag_variants", "fst")
     region_values = vector("region_all", "fst")
-    tag_low = vector("haplotype_tag_snps", "fst_ci_low")
-    tag_high = vector("haplotype_tag_snps", "fst_ci_high")
+    tag_low = vector("haplotype_tag_variants", "fst_ci_low")
+    tag_high = vector("haplotype_tag_variants", "fst_ci_high")
     region_low = vector("region_all", "fst_ci_low")
     region_high = vector("region_all", "fst_ci_high")
-    
-    finite = np.concatenate([array[np.isfinite(array)] for array in
-                             (tag_values, region_values, tag_low, tag_high,
-                              region_low, region_high)])
+
+    # Without CI the right-hand column is a bare number with nothing to explain a
+    # minus sign, so a negative estimate (no differentiation, only sampling noise)
+    # is drawn and printed as zero. With CI the interval itself shows that zero is
+    # inside it, so the raw estimate stays. The tables always keep the raw value.
+    floor_zero = not show_ci
+    tag_shown = np.asarray([_shown_fst(value, floor_zero) for value in tag_values])
+    region_shown = np.asarray([_shown_fst(value, floor_zero) for value in region_values])
+
+    # Without CI error bars the axis can follow the point estimates alone, which
+    # keeps the estimates from being squeezed against the left edge.
+    arrays = [tag_shown, region_shown]
+    if show_ci:
+        arrays.extend([tag_low, tag_high, region_low, region_high])
+    finite = np.concatenate([array[np.isfinite(array)] for array in arrays])
     
     if finite.size:
         low = min(0.0, float(finite.min()))
@@ -1210,6 +1344,9 @@ def plot_fst_comparison(path: Path, pops: Sequence[str],
         low, high = -0.05, 0.05
         
     margin = max(high - low, 0.05) * 0.12
+    # A floored figure has nothing to the left of zero, so it gets a token pad
+    # there instead of a full margin of empty plot.
+    left_edge = low - margin * (0.15 if floor_zero and low == 0.0 else 1.0)
 
     figure = plt.figure(figsize=(7.2, 3.5))
     ax = figure.add_axes([0.12, 0.17, 0.63, 0.74])
@@ -1218,56 +1355,58 @@ def plot_fst_comparison(path: Path, pops: Sequence[str],
     # y grows downwards, so y - offset sits visually above the row centre. The tag
     # marker is drawn last and the region marker is hollow, so a near-zero tag value
     # stays visible when both estimates almost coincide (EAS).
+    def draw_ci(x: float, row_y: float, low_ci: float, high_ci: float, colour: str) -> None:
+        if not show_ci or not (np.isfinite(low_ci) and np.isfinite(high_ci)):
+            return
+        
+        ax.errorbar([x], [row_y],
+                    xerr=[[max(x - low_ci, 0.0)], [max(high_ci - x, 0.0)]],
+                    fmt="none", ecolor=colour, elinewidth=0.9,
+                    capsize=2.2, capthick=0.9, zorder=2)
+
+    def value_label(value: float, low_ci: float, high_ci: float) -> str:
+        if not show_ci or not (np.isfinite(low_ci) and np.isfinite(high_ci)):
+            return _format_fst(value)
+
+        return (f"{_format_fst(value)}  "
+                f"[{_format_fst(low_ci)}, {_format_fst(high_ci)}]")
+
     y_positions = np.arange(len(visible_pops), dtype=np.float64)
     for y, tag_value, region_value, t_low, t_high, r_low, r_high in zip(
-            y_positions, tag_values, region_values, tag_low, tag_high,
+            y_positions, tag_shown, region_shown, tag_low, tag_high,
             region_low, region_high
     ):
         if np.isfinite(tag_value) and np.isfinite(region_value):
-            ax.plot([tag_value, region_value], [y, y], color="#b0b0b0", lw=1.0, zorder=1)
+            ax.plot([tag_value, region_value], [y, y], color=COLOUR_LINK, lw=1.0, zorder=1)
         
         if np.isfinite(region_value):
-            if np.isfinite(r_low) and np.isfinite(r_high):
-                ax.errorbar([region_value], [y],
-                            xerr=[[max(region_value - r_low, 0.0)],
-                                  [max(r_high - region_value, 0.0)]],
-                            fmt="none", ecolor=region_colour, elinewidth=0.9,
-                            capsize=2.2, capthick=0.9, zorder=2)
+            draw_ci(region_value, y, r_low, r_high, region_colour)
                 
             ax.scatter([region_value], [y], s=40, marker="s", facecolors="none",
                        edgecolors=region_colour, linewidths=1.2, zorder=3)
-            ax.text(1.04, y + 0.17,
-                    f"{_format_fst(region_value)}  "
-                    f"[{_format_fst(r_low)}, {_format_fst(r_high)}]",
+            ax.text(1.04, y + 0.17, value_label(region_value, r_low, r_high),
                     transform=text_transform, ha="left", va="center",
                     fontsize=6.0, fontfamily="DejaVu Sans Mono", color=region_colour)
         
         if np.isfinite(tag_value):
-            if np.isfinite(t_low) and np.isfinite(t_high):
-                ax.errorbar([tag_value], [y],
-                            xerr=[[max(tag_value - t_low, 0.0)],
-                                  [max(t_high - tag_value, 0.0)]],
-                            fmt="none", ecolor=tag_colour, elinewidth=0.9,
-                            capsize=2.2, capthick=0.9, zorder=2)
+            draw_ci(tag_value, y, t_low, t_high, tag_colour)
             ax.scatter([tag_value], [y], s=36, marker="o", color=tag_colour,
                        edgecolors="white", linewidths=0.8, zorder=4)
-            ax.text(1.04, y - 0.17,
-                    f"{_format_fst(tag_value)}  "
-                    f"[{_format_fst(t_low)}, {_format_fst(t_high)}]",
+            ax.text(1.04, y - 0.17, value_label(tag_value, t_low, t_high),
                     transform=text_transform, ha="left", va="center",
                     fontsize=6.0, fontfamily="DejaVu Sans Mono", color=tag_colour)
 
-    ax.text(1.04, -0.62, "F$_{ST}$  [95% CI]", transform=text_transform,
-            ha="left", va="center", fontsize=6.0, color="#666666")
+    ax.text(1.04, -0.62, "F$_{ST}$  [95% CI]" if show_ci else "F$_{ST}$",
+            transform=text_transform, ha="left", va="center", fontsize=6.0,
+            color=COLOUR_TEXT)
     
-    ax.axvline(0.0, color="#666666", ls="--", lw=0.8, zorder=1)
-    ax.set_xlim(low - margin, high + margin)
+    ax.axvline(0.0, color=COLOUR_TEXT, ls="--", lw=0.8, zorder=1)
+    ax.set_xlim(left_edge, high + margin)
     ax.set_ylim(len(visible_pops) - 0.5, -0.75)
     ax.set_yticks(y_positions)
     ax.set_yticklabels([f"{pop} (N={pop_samples.get(pop, 0):,})"
                         for pop in visible_pops], fontsize=7.0)
-    ax.set_xlabel("Hudson $F_{ST}$ (ratio of averages)", fontsize=8)
-    ax.grid(axis="x", color="#e8e8e8", lw=0.6, zorder=0)
+    ax.set_xlabel("$F_{ST}$ (ratio of averages)", fontsize=7)
     ax.set_axisbelow(True)
     
     for side in ("top", "right", "left"):
@@ -1276,23 +1415,27 @@ def plot_fst_comparison(path: Path, pops: Sequence[str],
     ax.tick_params(axis="y", length=0, pad=2)
 
     handles = [Line2D([], [], marker="o", linestyle="", color=tag_colour,
-                      label="Haplotype tag SNPs"),
+                      label="Haplotype tag variants"),
                Line2D([], [], marker="s", linestyle="", markerfacecolor="white",
-                      markeredgecolor=region_colour, label="Region-wide union")]
+                      markeredgecolor=region_colour, label="Region-wide")]
     ax.legend(handles=handles, loc="upper right", fontsize=6.0, frameon=False,
               handletextpad=0.4, borderaxespad=0.2)
 
-    figure.suptitle(f"Hudson $F_{{ST}}$ of the East Asian reference panel (N={n_ref:,}) "
-                    f"against 1KGP super-populations", fontsize=9, x=0.01, ha="left",
-                    y=0.97)
-    figure.text(0.01, 0.015,
-                "F$_{ST}$: Bhatia et al. (2013) ratio of averages; error bars are 95% "
-                "leave-one-variant-out jackknife CIs.\n"
-                "Sites fixed for the same allele in both populations (D=0) are excluded; "
-                "strong LD makes the CI a lower bound; variant counts are in fst_summary.tsv.",
-                fontsize=5.8, color="#666666")
+    figure.suptitle(f"$F_{{ST}}$ of the BIGCS (N={n_ref:,}) against 1KGP super-populations", 
+                    fontsize=7, x=0.01, ha="left", y=0.97)
+    # if show_ci:
+    #     note = ("F$_{ST}$: Bhatia et al. (2013) ratio of averages; error bars are 95% "
+    #             "leave-one-variant-out jackknife CIs.\n"
+    #             "Sites fixed for the same allele in both populations (D=0) are excluded; "
+    #             "strong LD makes the CI a lower bound; variant counts are in fst_summary.tsv.")
+    # else:
+    #     note = ("F$_{ST}$: Bhatia et al. (2013) ratio of averages.\n"
+    #             "Sites fixed for the same allele in both populations (D=0) are excluded; "
+    #             "95% CIs and variant counts are in fst_summary.tsv.")
+    # figure.text(0.01, 0.015, note, fontsize=5.8, color="#666666")
     
-    figure.savefig(path, bbox_inches="tight")
+    # Crop to the drawn content so the page has no empty margins (see figure 1).
+    figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
     plt.close(figure)
 
 
@@ -1301,6 +1444,7 @@ def main() -> None:
     for label, path in (("--ref-vcf", args.ref_vcf), ("--nipt-vcf", args.nipt_vcf)):
         if not path.exists():
             sys.exit(f"[ERROR] {label} does not exist: {path}")
+            
     if args.clean_nipt_samples is not None and not args.clean_nipt_samples.exists():
         sys.exit(f"[ERROR] --clean-nipt-samples does not exist: {args.clean_nipt_samples}")
     if args.kgp_vcf is not None and not args.kgp_vcf.exists():
@@ -1332,9 +1476,9 @@ def main() -> None:
     r2 = pairwise_r2(candidate_hap)
     core_indices = largest_connected_component(r2, candidate_infos, args.r2_thresh)
     if core_indices.size == 0:
-        sys.exit("[ERROR] No tag-SNP connected component could be built.")
+        sys.exit("[ERROR] No tag-variant connected component could be built.")
     if core_indices.size == 1:
-        warn("Only one tag SNP passed --r2-thresh; the haplotype call will be based on "
+        warn("Only one tag variant passed --r2-thresh; the haplotype call will be based on "
              "that single site. Consider lowering --r2-thresh or widening the AC range.")
 
     order = sorted(range(core_indices.size),
@@ -1350,7 +1494,7 @@ def main() -> None:
     tag_span = max(info.pos for info in tag_infos) - min(info.pos for info in tag_infos) + 1
     tag_af = [info.af for info in tag_infos]
     
-    log(f"Captured haplotype: {len(tag_infos)} tag SNPs, span {tag_span:,} bp, "
+    log(f"Captured haplotype: {len(tag_infos)} tag variants, span {tag_span:,} bp, "
         f"AF {min(tag_af) * 100:.3f}%-{max(tag_af) * 100:.3f}%.")
     
     stats_ref = carrier_stats(tag_hap_ref)
@@ -1363,7 +1507,7 @@ def main() -> None:
         args.nipt_vcf, chrom, region_start, region_end, clean_samples, tag_keys
     )
     if n_tag_found < len(tag_keys):
-        warn(f"{len(tag_keys) - n_tag_found} tag SNP(s) are absent or fully missing "
+        warn(f"{len(tag_keys) - n_tag_found} tag variant(s) are absent or fully missing "
              f"from the NIPT cohort.")
     
     # Score against the full tag set, not only the polymorphic rows: dropping a
@@ -1371,17 +1515,17 @@ def main() -> None:
     # partial haplotypes to complete carriers.
     n_monomorphic = int((tag_hap_nipt.sum(axis=1) == 0).sum())
     if n_monomorphic:
-        warn(f"{n_monomorphic} NIPT tag SNP(s) are monomorphic or absent and therefore "
+        warn(f"{n_monomorphic} NIPT tag variant(s) are monomorphic or absent and therefore "
              f"contribute a zero dosage; NIPT carrier frequencies are conservative.")
         
     if n_tag_found == 0:
-        warn("No tag SNP is present in the NIPT cohort; NIPT carrier statistics are skipped.")
+        warn("No tag variant is present in the NIPT cohort; NIPT carrier statistics are skipped.")
         stats_nipt: Optional[CarrierStats] = None
     else:
         stats_nipt = carrier_stats(tag_hap_nipt)
         log_carrier_stats("NIPT cohort", stats_nipt, len(tag_keys))
 
-    tag_table = Path(f"{out_prefix}.haplotype_tag_snps.tsv")
+    tag_table = Path(f"{out_prefix}.haplotype_tag_variants.tsv")
     fst_table = Path(f"{out_prefix}.fst_summary.tsv")
     figure1 = Path(f"{out_prefix}.Figure1_LD_FST.pdf")
     figure2 = Path(f"{out_prefix}.Figure2_Concordance.pdf")
@@ -1410,7 +1554,7 @@ def main() -> None:
                                        ref_cohort.n_samples, kgp_samples[pop])
             
             fst_tag[pop] = tag_result.fst
-            for variant_set, result in (("haplotype_tag_snps", tag_result), ("region_all", region_result)):
+            for variant_set, result in (("haplotype_tag_variants", tag_result), ("region_all", region_result)):
                 fst_rows.append({
                     "comparison": f"REF_vs_{pop}",
                     "variant_set": variant_set,
@@ -1430,7 +1574,8 @@ def main() -> None:
                 f"[{region_result.ci_low:.4f}, {region_result.ci_high:.4f}] "
                 f"({region_result.n_used:,}/{region_result.n_total:,} variants).")
             
-        plot_fst_comparison(fst_figure, pops, fst_rows, kgp_samples, ref_cohort.n_samples)
+        plot_fst_comparison(fst_figure, pops, fst_rows, kgp_samples, ref_cohort.n_samples,
+                            show_ci=not args.no_fst_ci)
     else:
         warn("No 1KGP input was supplied; FST columns will be NA and Figure 1C only shows "
              "the reference and NIPT cohorts.")
