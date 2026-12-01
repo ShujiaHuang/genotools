@@ -972,6 +972,7 @@ def _panel_gene(ax, tag_infos: Sequence[VariantInfo], exons: Sequence[GeneExon],
                 region_start: int, region_end: int, chrom: str) -> None:
     """Panel A: optional gene model with tag-variant positions."""
     ax.hlines(0.0, region_start, region_end, color=COLOUR_TEXT, lw=1.6, zorder=2)
+
     if exons:
         # Short exons are invisible at 100-kb scale, so each box is widened around
         # its true centre to stay legible in the schematic.
@@ -986,12 +987,13 @@ def _panel_gene(ax, tag_infos: Sequence[VariantInfo], exons: Sequence[GeneExon],
             width = max(exon_end - exon_start + 1, min_width)
             ax.add_patch(Rectangle((centre - width / 2.0, -0.16), width, 0.32,
                                    facecolor=COLOUR_MUTED, edgecolor="none", zorder=3))
+            
             label_x = centre if previous_x is None else max(centre, previous_x + min_gap)
             if abs(label_x - centre) > 1.0:
                 ax.plot([centre, label_x], [-0.18, -0.27], color=COLOUR_MUTED,
                         lw=0.5, solid_capstyle="butt", clip_on=False, zorder=2)
-            ax.text(label_x, -0.30, label, ha="center", va="top", fontsize=5.8,
-                    color=COLOUR_MUTED)
+                
+            ax.text(label_x, -0.30, label, ha="center", va="top", fontsize=5.8, color=COLOUR_MUTED)
             previous_x = label_x
 
     positions = np.asarray([info.pos for info in tag_infos], dtype=np.float64)
@@ -1014,7 +1016,7 @@ def _panel_gene(ax, tag_infos: Sequence[VariantInfo], exons: Sequence[GeneExon],
         ax.spines[side].set_visible(False)
         
     ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value / 1e6:.3f}"))
-    ax.set_xlabel(f"{chrom} position (Mb, GRCh38)")
+    ax.set_xlabel(f"{chrom}:{region_start:,}-{region_end:,} position (Mb, GRCh38)")
 
 
 def _panel_ld(ax, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray) -> None:
@@ -1148,8 +1150,8 @@ def plot_figure1(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarra
         own_left = _label_left_edge(axis, renderer)
         _panel_letter(axis, letter, own_left if own_left is not None else shared_left)
 
-    figure.suptitle(f"{chrom}:{region_start:,}-{region_end:,} conserved haplotype, "
-                    f"LD block and cross-cohort allele frequencies", fontsize=7, y=0.98)
+    # figure.suptitle(f"{chrom}:{region_start:,}-{region_end:,} conserved haplotype, "
+    #                 f"LD block and cross-cohort allele frequencies", fontsize=7, y=0.98)
     # Crop to the drawn content so the page has no empty margins; the trimmed
     # page is still under the 183 mm double-column limit, so nothing is rescaled.
     figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
@@ -1187,6 +1189,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     shared_keys = [key for key, ref_info in ref_variants.items()
                    if key in nipt_variants and ref_info.af > 0
                    and nipt_variants[key].af > 0]
+    
     if shared_keys:
         ref_af = np.asarray([ref_variants[key].af for key in shared_keys])
         nipt_af = np.asarray([nipt_variants[key].af for key in shared_keys])
@@ -1203,6 +1206,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
             ax_a.scatter(ref_af[tag_mask], nipt_af[tag_mask], s=42, marker="D",
                          facecolors="none", edgecolors=COLOUR_ACCENT, linewidths=1.1,
                          label="Haplotype tag variants", zorder=5)
+            
         lower = max(float(min(ref_af.min(), nipt_af.min())), 1e-6)
         upper = float(max(ref_af.max(), nipt_af.max()))
         ax_a.plot([lower, upper], [lower, upper], ls="--", color=COLOUR_TEXT, lw=0.9,
@@ -1230,6 +1234,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     else:
         ax_a.text(0.5, 0.5, "No shared variants with AF > 0", ha="center", va="center",
                   transform=ax_a.transAxes)
+        
     ax_a.set_xlabel("Reference panel allele frequency (log scale)")
     ax_a.set_ylabel("NIPT imputed allele frequency (log scale)")
     for side in ("top", "right"):
@@ -1299,8 +1304,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     for axis, letter in ((ax_a, "a"), (ax_b, "b")):
         _panel_letter(axis, letter, _label_left_edge(axis, renderer))
 
-    figure.suptitle(f"NIPT imputation concordance and recovery across {region_label}",
-                    fontsize=7, y=0.985)
+    # figure.suptitle(f"NIPT imputation concordance and recovery across {region_label}", fontsize=7, y=0.985)
     # Crop to the drawn content so the page has no empty margins (see figure 1).
     figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
     plt.close(figure)
@@ -1475,9 +1479,12 @@ def plot_fst_comparison(path: Path, pops: Sequence[str],
     ax.set_xlim(left_edge, high + margin)
     ax.set_ylim(len(visible_pops) - 0.5, -0.75)
     ax.set_yticks(y_positions)
-    ax.set_yticklabels([f"{pop} (N={pop_samples.get(pop, 0):,})"
-                        for pop in visible_pops], fontsize=7.0)
-    ax.set_xlabel("$F_{ST}$ (ratio of averages)", fontsize=7)
+    ax.set_yticklabels([f"{pop} (N={pop_samples.get(pop, 0):,})" for pop in visible_pops], fontsize=7.0)
+    ax.set_xlabel(
+        f"$F_{{ST}}$ (ratio of averages) of the BIGCS (N={n_ref:,}) "
+        "against 1KGP super-populations",
+        fontsize=7
+    )
     ax.set_axisbelow(True)
     
     for side in ("top", "right", "left"):
@@ -1492,19 +1499,7 @@ def plot_fst_comparison(path: Path, pops: Sequence[str],
     ax.legend(handles=handles, loc="upper right", fontsize=6.0, frameon=False,
               handletextpad=0.4, borderaxespad=0.2)
 
-    figure.suptitle(f"$F_{{ST}}$ of the BIGCS (N={n_ref:,}) against 1KGP super-populations", 
-                    fontsize=7, x=0.01, ha="left", y=0.97)
-    # if show_ci:
-    #     note = ("F$_{ST}$: Bhatia et al. (2013) ratio of averages; error bars are 95% "
-    #             "leave-one-variant-out jackknife CIs.\n"
-    #             "Sites fixed for the same allele in both populations (D=0) are excluded; "
-    #             "strong LD makes the CI a lower bound; variant counts are in fst_summary.tsv.")
-    # else:
-    #     note = ("F$_{ST}$: Bhatia et al. (2013) ratio of averages.\n"
-    #             "Sites fixed for the same allele in both populations (D=0) are excluded; "
-    #             "95% CIs and variant counts are in fst_summary.tsv.")
-    # figure.text(0.01, 0.015, note, fontsize=5.8, color="#666666")
-    
+    # figure.suptitle(f"$F_{{ST}}$ of the BIGCS (N={n_ref:,}) against 1KGP super-populations", fontsize=7, x=0.01, ha="left", y=0.97)
     # Crop to the drawn content so the page has no empty margins (see figure 1).
     figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
     plt.close(figure)
