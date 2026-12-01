@@ -194,6 +194,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gene-model", type=Path, default=None,
                         help="Optional BED file with exon intervals (0-based half-open) drawn "
                              "in Figure 1A; rows on other contigs are ignored.")
+    parser.add_argument("--vep-vcf", type=Path, default=None,
+                        help="Optional sites-only VEP VCF/BCF whose INFO/CSQ annotates the "
+                             "gene region of each tag variant (exon, intron, UTR, ...); the "
+                             "tag table gains a vep_consequence column after rsid.")
     parser.add_argument("--min-ac", type=int, default=20,
                         help="Minimum reference-panel allele count for candidate tag variants "
                              "(default: 20; also marks the imputation AF cutoff in Figure 2).")
@@ -742,6 +746,66 @@ def load_kgp_cohorts(path: Path, chrom: str, start: int, end: int,
     return counts, called_by_pop, pops
 
 
+def csq_format_fields(header: pysam.VariantHeader) -> List[str]:
+    """Column names of INFO/CSQ, read from the ``Format:`` part of its description."""
+    if "CSQ" not in header.info or "Format:" not in header.info["CSQ"].description:
+        return []
+
+    return header.info["CSQ"].description.split("Format:")[1].strip().strip('"').split("|")
+
+
+def _representative_csq(entries: Sequence[Dict[str, str]]) -> Dict[str, str]:
+    """MANE Select first, then the VEP canonical transcript, then the first entry."""
+    for entry in entries:
+        if entry.get("MANE_SELECT"):
+            return entry
+    for entry in entries:
+        if entry.get("CANONICAL") == "YES":
+            return entry
+
+    return entries[0] if entries else {}
+
+
+def load_vep_consequences(path: Path, chrom: str, start: int, end: int,
+                          keys: Sequence[VariantKey]) -> Dict[VariantKey, str]:
+    """Gene-region consequence of each variant (exon, intron, UTR, ...) from VEP.
+
+    The VEP file is a sites-only VCF/BCF carrying the Ensembl VEP ``Consequence``
+    field in INFO/CSQ. Multi-allelic records are matched per ALT allele through
+    ALLELE_NUM. One string is kept per variant: its MANE Select transcript's
+    consequence, falling back to the canonical transcript and then to the first
+    CSQ entry. Variants the file does not annotate are simply absent from the
+    result, so the caller can write them as NA.
+    """
+    wanted = set(keys)
+    consequences: Dict[VariantKey, str] = {}
+    with pysam.VariantFile(str(path)) as vcf:
+        fields = csq_format_fields(vcf.header)
+        if not fields:
+            sys.exit(f"[ERROR] --vep-vcf carries no INFO/CSQ Format description: {path}")
+        contig = resolve_contig(vcf.header, chrom, path)
+        for record in region_records(vcf, contig, start, end, path):
+            if "CSQ" not in record.info or record.alts is None:
+                continue
+            
+            raw = record.info["CSQ"]
+            rows = [raw] if isinstance(raw, str) else list(raw)
+            entries = [dict(zip(fields, str(row).split("|"))) for row in rows]
+            for alt_index, alt in enumerate(record.alts, start=1):
+                key = (record.chrom.lower(), record.pos, record.ref, alt)
+                if key not in wanted:
+                    continue
+                
+                hits = [entry for entry in entries
+                        if not (str(entry.get("ALLELE_NUM", "")).isdigit()
+                                and int(entry["ALLELE_NUM"]) != alt_index)]
+                consequence = _representative_csq(hits).get("Consequence", "").strip()
+                if consequence:
+                    consequences[key] = consequence
+
+    return consequences
+
+
 def _jackknife_fst(numerator: np.ndarray, denominator: np.ndarray) -> Tuple[float, float, float]:
     """Leave-one-variant-out jackknife SE and normal-approximation 95% CI.
 
@@ -833,12 +897,13 @@ def _format_float(value: float, digits: int) -> str:
 def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray,
                     nipt_variants: Dict[VariantKey, VariantInfo],
                     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
-                    pop_columns: Sequence[str]) -> None:
+                    pop_columns: Sequence[str],
+                    vep_consequences: Dict[VariantKey, str]) -> None:
     n_tags = len(tag_infos)
     with open(path, "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        header = ["chrom", "pos", "rsid", "ref", "alt", "ref_ac", "ref_an", "ref_af",
-                  "nipt_ac", "nipt_an", "nipt_af"]
+        header = ["chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
+                  "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
         header.extend(f"af_{pop}" for pop in pop_columns)
         header.append("mean_r2_to_core")
         writer.writerow(header)
@@ -849,7 +914,9 @@ def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.nda
             else:
                 mean_r2 = float("nan")
             nipt = nipt_variants.get(info.key)
-            row: List[object] = [info.chrom, info.pos, info.rsid, info.ref, info.alt,
+            row: List[object] = [info.chrom, info.pos, info.rsid,
+                                 vep_consequences.get(info.key, "NA"),
+                                 info.ref, info.alt,
                                  info.ac, info.an, _format_float(info.af, 6)]
             if nipt is None:
                 row.extend(["NA", "NA", "NA"])
@@ -1056,9 +1123,11 @@ def plot_figure1(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarra
     })
     # Double-column width for Nature Portfolio journals: 183 mm. The height is
     # set so panel B's heatmap axes stay square once the colorbar has taken its
-    # share of the cell; hspace keeps panel A close to b/c below it.
-    figure = plt.figure(figsize=(7.2, 4.4))
-    grid = figure.add_gridspec(2, 2, height_ratios=(1.05, 2.35), width_ratios=(1.0, 1.2),
+    # share of the cell; hspace keeps panel A close to b/c below it and the wide
+    # C column keeps the three-line tick labels of panel C from touching.
+    figure = plt.figure(figsize=(8.0, 4.4))
+    grid = figure.add_gridspec(2, 2, height_ratios=(1.05, 2.35), 
+                               width_ratios=(1.0, 1.44),
                                hspace=0.55, wspace=0.55)
     ax_a = figure.add_subplot(grid[0, :])
     ax_b = figure.add_subplot(grid[1, 0])
@@ -1455,6 +1524,8 @@ def main() -> None:
         sys.exit(f"[ERROR] --kgp-panel does not exist: {args.kgp_panel}")
     if args.gene_model is not None and not args.gene_model.exists():
         sys.exit(f"[ERROR] --gene-model does not exist: {args.gene_model}")
+    if args.vep_vcf is not None and not args.vep_vcf.exists():
+        sys.exit(f"[ERROR] --vep-vcf does not exist: {args.vep_vcf}")
 
     chrom, region_start, region_end = parse_region(args.region)
     out_prefix = args.out_prefix
@@ -1533,6 +1604,21 @@ def main() -> None:
     figure2 = Path(f"{out_prefix}.Figure2_Concordance.pdf")
     fst_figure = Path(f"{out_prefix}.Figure3_FST_Comparison.pdf")
 
+    # The gene region of a tag variant (exon, intron, UTR, ...) comes from VEP and
+    # only annotates the tag table; every statistic above is independent of it.
+    vep_consequences: Dict[VariantKey, str] = {}
+    if args.vep_vcf is not None:
+        vep_consequences = load_vep_consequences(args.vep_vcf, chrom, region_start,
+                                                 region_end, tag_keys)
+        n_missing = sum(1 for key in tag_keys if key not in vep_consequences)
+        if n_missing:
+            warn(f"{n_missing} tag variant(s) are not annotated in --vep-vcf and are written "
+                 f"with vep_consequence=NA.")
+        log(f"VEP annotation: {len(vep_consequences):,}/{len(tag_keys):,} tag variants "
+            f"carry a consequence.")
+    else:
+        warn("No --vep-vcf was supplied; the vep_consequence column of the tag table is NA.")
+
     ref_counts = {key: (info.ac, info.an) for key, info in ref_cohort.variants.items()}
     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]] = {}
     kgp_samples: Dict[str, int] = {}
@@ -1588,7 +1674,8 @@ def main() -> None:
     pop_columns = list(SUPER_POP_ORDER)
     pop_columns.extend(pop for pop in pops if pop not in pop_columns)
 
-    write_tag_table(tag_table, tag_infos, tag_r2, nipt_cohort.variants, kgp_counts, pop_columns)
+    write_tag_table(tag_table, tag_infos, tag_r2, nipt_cohort.variants, kgp_counts, pop_columns,
+                    vep_consequences)
     write_fst_table(fst_table, fst_rows)
 
     tag_af_by_pop: Dict[str, List[Optional[float]]] = {}
