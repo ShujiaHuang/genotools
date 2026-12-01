@@ -1054,9 +1054,11 @@ def plot_figure1(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarra
         "pdf.fonttype": 42,
         "savefig.dpi": 300,
     })
-    # Double-column width for Nature Portfolio journals: 183 mm.
-    figure = plt.figure(figsize=(7.2, 5.6))
-    grid = figure.add_gridspec(2, 2, height_ratios=(1.05, 2.35), width_ratios=(1.0, 1.2), 
+    # Double-column width for Nature Portfolio journals: 183 mm. The height is
+    # set so panel B's heatmap axes stay square once the colorbar has taken its
+    # share of the cell; hspace keeps panel A close to b/c below it.
+    figure = plt.figure(figsize=(7.2, 4.4))
+    grid = figure.add_gridspec(2, 2, height_ratios=(1.05, 2.35), width_ratios=(1.0, 1.2),
                                hspace=0.55, wspace=0.55)
     ax_a = figure.add_subplot(grid[0, :])
     ax_b = figure.add_subplot(grid[1, 0])
