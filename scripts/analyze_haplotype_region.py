@@ -1326,8 +1326,8 @@ def _shown_fst(value: float, floor_zero: bool = False) -> float:
 
 def _format_fst(value: float, floor_zero: bool = False) -> str:
     """Format an FST estimate at three decimals without a distracting negative zero."""
-    text = f"{_shown_fst(value, floor_zero):.3f}"
-    return "0.000" if text == "-0.000" else text
+    text = f"{_shown_fst(value, floor_zero):.4f}"
+    return "0.0000" if text == "-0.0000" else text
 
 
 def _sort_pops_by_fst(pops: Sequence[str],
