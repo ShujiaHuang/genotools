@@ -25,8 +25,9 @@ All VCF/BCF input is read with pysam.VariantFile only. Every input must use
 the same contig name as --region: comparisons are case-insensitive, but the
 'chr' prefix is never added or removed.
 
-Author: Shujia Huang & Qoder
+Author: Shujia Huang
 Date: 2026-11-28
+
 
 Examples
 --------
@@ -1029,11 +1030,14 @@ def _panel_ld(ax, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray) -> None:
         return
     
     data = np.array(tag_r2, dtype=np.float64, copy=True)
-    mask = np.triu(np.ones_like(data, dtype=bool), k=1) | ~np.isfinite(data)
+    # Both axes increase left-to-right and bottom-to-top, so the retained
+    # half-matrix is the visual lower-left triangle: mask the cells below the
+    # diagonal (i > j) and pin row 0 to the bottom edge (origin="lower").
+    mask = np.tril(np.ones_like(data, dtype=bool), k=-1) | ~np.isfinite(data)
     masked = np.ma.array(data, mask=mask)
     # "auto" rather than "equal": a forced square would leave the heatmap
     # shorter than panel C and break the shared top edge of the row.
-    image = ax.imshow(masked, cmap="magma", vmin=0.0, vmax=1.0, origin="upper",
+    image = ax.imshow(masked, cmap="magma", vmin=0.0, vmax=1.0, origin="lower",
                       interpolation="nearest", aspect="auto")
     colorbar = ax.figure.colorbar(image, ax=ax, fraction=0.046, pad=0.03)
     colorbar.set_label("Pairwise LD r²", fontsize=7)
@@ -1289,14 +1293,15 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     if recovery_counts and sum(total for _, total in recovery_counts) > 0:
         overall_hits = sum(hits for hits, _ in recovery_counts)
         overall_total = sum(total for _, total in recovery_counts)
-        ax_b.text(0.98, 0.97,
-                  f"Overall {overall_hits}/{overall_total} ({overall_hits / overall_total * 100:.1f}%)",
-                  transform=ax_b.transAxes, 
-                  ha="right", 
-                  va="top", 
-                  fontsize=6.8,
-                  bbox=dict(boxstyle="round,pad=0.3", facecolor="white",
-                            edgecolor=COLOUR_GRID, alpha=0.9))
+        # 先不用给出这个图例，用处不大
+        # ax_b.text(0.98, 0.97,
+        #           f"Overall {overall_hits}/{overall_total} ({overall_hits / overall_total * 100:.1f}%)",
+        #           transform=ax_b.transAxes, 
+        #           ha="right", 
+        #           va="top", 
+        #           fontsize=6.8,
+        #           bbox=dict(boxstyle="round,pad=0.3", facecolor="white",
+        #                     edgecolor=COLOUR_GRID, alpha=0.9))
 
     # Letters go on last so each one can sit flush with its own y-axis label.
     figure.canvas.draw()
@@ -1325,7 +1330,7 @@ def _shown_fst(value: float, floor_zero: bool = False) -> float:
 
 
 def _format_fst(value: float, floor_zero: bool = False) -> str:
-    """Format an FST estimate at three decimals without a distracting negative zero."""
+    """Format an FST estimate at four decimals without a distracting negative zero."""
     text = f"{_shown_fst(value, floor_zero):.4f}"
     return "0.0000" if text == "-0.0000" else text
 

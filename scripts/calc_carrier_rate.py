@@ -14,7 +14,7 @@ Variant filtering (--region / --bed mode):
                     ALL annotated variants are included.
   --exclude-conflicting : Exclude variants with 'conflicting' in CLIN_SIG.
 
-Author: Shujia Huang & Gemini
+Author: Shujia Huang
 Date: 2026-11-25
 
 
@@ -81,7 +81,6 @@ python calc_carrier_rate.py \
     -o acmg_clinvar_plus_plof.tsv
     
 一些值得注意的地方：
-
 1. 按照 VEP Consequence 注释信息提取 pLoF 变异，两个方式：
     (1) --vep-filter stop_gained,frameshift_variant,splice_donor_variant,splice_acceptor_variant (这些是gnomAD定义的 pLoF)
     (2) --vep-filter stop_gained,frameshift_variant,splice_donor_variant,splice_acceptor_variant,start_lost,stop_lost,transcript_ablation 

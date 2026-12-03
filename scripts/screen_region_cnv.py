@@ -35,7 +35,7 @@ Outputs (all under --out-prefix):
                          the whole scan window, so events outside the target stay visible
   .copy_ratio_matrix.tsv.gz  optional normalized bin matrix (--save-matrix)
 
-Author: Shujia Huang and Gemini & Qoder
+Author: Shujia Huang
 Date: 2026-11-27
 """
 import argparse
