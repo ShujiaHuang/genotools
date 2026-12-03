@@ -55,7 +55,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pysam
@@ -681,8 +681,15 @@ def load_kgp_panel(path: Path) -> Dict[str, str]:
 
 def load_kgp_cohorts(path: Path, chrom: str, start: int, end: int,
                      sample2pop: Dict[str, str]) -> Tuple[Dict[str, Dict[VariantKey, Tuple[int, int]]],
-                                                          Dict[str, int], List[str]]:
-    """Collect per-super-population AC/AN for every biallelic variant in the region."""
+                                                          Dict[str, int], List[str],
+                                                          Dict[str, Set[VariantKey]]]:
+    """Collect per-super-population AC/AN for every biallelic variant in the region.
+
+    A variant whose genotypes are all missing within a super-population has AN=0 for
+    that population and is therefore absent from its count table. Those (population,
+    variant) pairs are returned separately so the caller can flag them instead of
+    silently treating an uncalled site as homozygous reference.
+    """
     vcf = open_variant_file(path, "1KGP VCF")
     sample_names = list(vcf.header.samples)
     observed_pops = {sample2pop[name].upper() for name in sample_names if name in sample2pop}
@@ -708,6 +715,7 @@ def load_kgp_cohorts(path: Path, chrom: str, start: int, end: int,
 
     contig = resolve_contig(vcf.header, chrom, path)
     counts: Dict[str, Dict[VariantKey, Tuple[int, int]]] = {pop: {} for pop in pops}
+    uncalled: Dict[str, Set[VariantKey]] = {pop: set() for pop in pops}
     for rec in region_records(vcf, contig, start, end, path):
         if not is_biallelic(rec):
             continue
@@ -735,6 +743,9 @@ def load_kgp_cohorts(path: Path, chrom: str, start: int, end: int,
         for index, pop in enumerate(pops):
             if an[index] > 0:
                 counts[pop][key] = (int(ac[index]), int(an[index]))
+            else:
+                uncalled[pop].add(key)
+                
     vcf.close()
 
     if not any(counts.values()):
@@ -744,7 +755,7 @@ def load_kgp_cohorts(path: Path, chrom: str, start: int, end: int,
     log("1KGP super-populations: " + ", ".join(
         f"{pop}={called_by_pop[pop]:,}" for pop in pops) + " samples.")
     
-    return counts, called_by_pop, pops
+    return counts, called_by_pop, pops, uncalled
 
 
 def csq_format_fields(header: pysam.VariantHeader) -> List[str]:
@@ -879,6 +890,33 @@ def hudson_fst(keys: Sequence[VariantKey],
     fst = numerator / denominator if denominator > 0 else float("nan")
     se, ci_low, ci_high = _jackknife_fst(numerator_k[usable], denominator_k[usable])
     return FstResult(fst, n_total, int(usable.sum()), se, ci_low, ci_high)
+
+
+def warn_uncalled_union_sites(uncalled: Dict[str, Set[VariantKey]],
+                              keys: Sequence[VariantKey]) -> None:
+    """Flag union variants with no called genotype in a 1KGP super-population.
+
+    hudson_fst() fills such sites as AC=0/AN=2N, i.e. homozygous reference, which is
+    only right when the population really is monomorphic for the reference allele; a
+    merely uncalled site then inflates FST. Restricting the check to the union keeps
+    variants that never enter a comparison from triggering noise.
+    """
+    key_set = set(keys)
+    affected = {pop: [key for key in sorted(sites) if key in key_set]
+                for pop, sites in uncalled.items()}
+    affected = {pop: sites for pop, sites in affected.items() if sites}
+    if not affected:
+        return
+
+    n_sites = sum(len(sites) for sites in affected.values())
+    per_pop = ", ".join(f"{pop}={len(sites)}" for pop, sites in affected.items())
+    examples = [f"{key[0]}:{key[1]:,} ({pop})"
+                for pop, sites in affected.items() for key in sites[:2]]
+    
+    warn(f"1KGP: {n_sites} of {len(key_set):,} union site(s) have AN=0 in a "
+         f"super-population ({per_pop}); the FST estimator fills them as AC=0/AN=2N "
+         f"(homozygous reference), which inflates differentiation if they were merely "
+         f"uncalled. Check the upstream call set. Examples: {', '.join(examples[:6])}.")
 
 
 def mean_sem(values: Sequence[Optional[float]]) -> Tuple[float, float]:
@@ -1213,8 +1251,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
             
         lower = max(float(min(ref_af.min(), nipt_af.min())), 1e-6)
         upper = float(max(ref_af.max(), nipt_af.max()))
-        ax_a.plot([lower, upper], [lower, upper], ls="--", color=COLOUR_TEXT, lw=0.9,
-                  label="y = x")
+        ax_a.plot([lower, upper], [lower, upper], ls="--", color=COLOUR_TEXT, lw=0.9, label="y = x")
         r2_above = _pearson_r2(np.log10(ref_af[above]), np.log10(nipt_af[above]))
         r2_all = _pearson_r2(np.log10(ref_af), np.log10(nipt_af))
         ax_a.axvline(threshold_af, color=COLOUR_ACCENT, ls=":", lw=1.0)
@@ -1243,6 +1280,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     ax_a.set_ylabel("NIPT imputed allele frequency (log scale)")
     for side in ("top", "right"):
         ax_a.spines[side].set_visible(False)
+        
     ax_a.legend(loc="lower right", fontsize=5.8, frameon=True)
 
     # Panel B: imputation recovery by reference minor allele count.
@@ -1284,8 +1322,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     ax_b.set_xticklabels(recovery_labels)
     ax_b.set_xlabel("Reference-panel minor allele count (MAC)")
     ax_b.set_ylabel("NIPT imputation recovery rate (%)")
-    # Extra headroom keeps the overall-recovery annotation clear of the bar labels.
-    ax_b.set_ylim(0.0, 130.0)
+    
     # Background gridlines are on Nature's avoid list; ticks carry the values.
     for side in ("top", "right"):
         ax_b.spines[side].set_visible(False)
@@ -1627,7 +1664,7 @@ def main() -> None:
     fst_tag: Dict[str, float] = {}
     if args.kgp_vcf is not None and args.kgp_panel is not None:
         sample2pop = load_kgp_panel(args.kgp_panel)
-        kgp_counts, kgp_samples, pops = load_kgp_cohorts(
+        kgp_counts, kgp_samples, pops, uncalled_kgp_sites = load_kgp_cohorts(
             args.kgp_vcf, chrom, region_start, region_end, sample2pop)
         
         union_keys = set(ref_cohort.variants) | set(nipt_cohort.variants)
@@ -1635,6 +1672,7 @@ def main() -> None:
             union_keys |= set(kgp_counts[pop])
         
         union_keys_list = sorted(union_keys, key=lambda key: (key[1], key[2], key[3]))
+        warn_uncalled_union_sites(uncalled_kgp_sites, union_keys_list)
         for pop in pops:
             tag_result = hudson_fst(tag_keys, ref_counts, kgp_counts[pop],
                                     ref_cohort.n_samples, kgp_samples[pop])
