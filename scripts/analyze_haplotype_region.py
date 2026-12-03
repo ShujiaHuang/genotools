@@ -200,8 +200,7 @@ def parse_args() -> argparse.Namespace:
                              "gene region of each tag variant (exon, intron, UTR, ...); the "
                              "tag table gains a vep_consequence column after rsid.")
     parser.add_argument("--min-ac", type=int, default=20,
-                        help="Minimum reference-panel allele count for candidate tag variants "
-                             "(default: 20; also marks the imputation AF cutoff in Figure 2).")
+                        help="Minimum reference-panel allele count for candidate tag variants (default: 20).")
     parser.add_argument("--max-ac", type=int, default=45,
                         help="Maximum reference-panel allele count for candidate tag variants (default: 45).")
     parser.add_argument("--r2-thresh", type=float, default=0.80,
@@ -1228,8 +1227,7 @@ def _pearson_r2(x: np.ndarray, y: np.ndarray) -> float:
 
 def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
                  nipt_variants: Dict[VariantKey, VariantInfo],
-                 tag_keys: Sequence[VariantKey], n_ref: int, min_ac: float,
-                 region_label: str) -> None:
+                 tag_keys: Sequence[VariantKey], region_label: str) -> None:
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
         "font.size": 7,
@@ -1242,51 +1240,42 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     # Without panel titles the axes can grow into the space the titles used to
     # occupy; only the 8-pt letters and the suptitle need room above them.
     figure.subplots_adjust(left=0.105, right=0.985, bottom=0.205, top=0.87, wspace=0.30)
-    threshold_af = min_ac / (2.0 * n_ref) if n_ref > 0 else float("nan")
 
-    # Panel A: reference versus NIPT allele frequency on log-log axes.
+    # Panel A: reference versus NIPT allele frequency on log-log axes. The only class
+    # break drawn here is tag versus non-tag: Panel B already bins the same sites by
+    # MAC, so a frequency cutoff on this panel would read as a second, different
+    # threshold. The selection rule (MAC >= --min-ac) belongs in the caption.
     shared_keys = [key for key, ref_info in ref_variants.items()
                    if key in nipt_variants and ref_info.af > 0
                    and nipt_variants[key].af > 0]
-    
+
     if shared_keys:
         ref_af = np.asarray([ref_variants[key].af for key in shared_keys])
         nipt_af = np.asarray([nipt_variants[key].af for key in shared_keys])
-        above = ref_af >= threshold_af
         tag_key_set = set(tag_keys)
         tag_mask = np.asarray([key in tag_key_set for key in shared_keys])
-        ax_a.scatter(ref_af[~above], nipt_af[~above], s=13, c=COLOUR_GREY, alpha=0.75,
-                     edgecolors="none", label="AF below cutoff")
-        ax_a.scatter(ref_af[above], nipt_af[above], s=15, c=COLOUR_PRIMARY, alpha=0.85,
-                     edgecolors="none", label="AF at/above cutoff")
-        if np.any(tag_mask):
-            # The accent hue links the tag variants to the MAC threshold they were selected
-            # by; the diamond outline keeps them distinct from the blue points beneath.
-            ax_a.scatter(ref_af[tag_mask], nipt_af[tag_mask], s=30, marker="D", alpha=0.5,
-                         facecolors="none", edgecolors=COLOUR_ACCENT, linewidths=0.6,
-                         label="Haplotype tag variants", zorder=5)
-            
+        background = ~tag_mask
+        ax_a.scatter(ref_af[background], nipt_af[background], s=13, c=COLOUR_GREY, alpha=0.75,
+                     edgecolors="none",
+                     label=f"Other shared variants (n={int(background.sum()):,})")
+
+        ax_a.scatter(ref_af[tag_mask], nipt_af[tag_mask], s=18, c=COLOUR_ACCENT, alpha=0.9,
+                     edgecolors="none", zorder=3,
+                     label=f"Haplotype tag variants (n={int(tag_mask.sum())})")
+
         lower = max(float(min(ref_af.min(), nipt_af.min())), 1e-6)
         upper = float(max(ref_af.max(), nipt_af.max()))
         ax_a.plot([lower, upper], [lower, upper], ls="--", color=COLOUR_TEXT, lw=0.9, label="y = x")
-        r2_above = _pearson_r2(np.log10(ref_af[above]), np.log10(nipt_af[above]))
+        
         r2_all = _pearson_r2(np.log10(ref_af), np.log10(nipt_af))
-        ax_a.axvline(threshold_af, color=COLOUR_ACCENT, ls=":", lw=1.0)
-        
-        # if np.isfinite(threshold_af):
-        #     ax_a.text(threshold_af * 1.06, lower * 1.5,
-        #               f"MAC={int(min_ac)} (AF={threshold_af * 100:.3f}%)",
-        #               rotation=90, va="bottom", ha="left", fontsize=5.8,
-        #               color=COLOUR_ACCENT)
-            
+        # No bounding box: the callout only sits over the sparse corner, and a drawn
+        # frame reads as a figure-internal footnote, which the journal style avoids.
+        # Both lines are kept short so the text stops well before the y = x diagonal.
         ax_a.text(0.03, 0.97,
-                  f"Pearson R² = {r2_above:.4f} (AF ≥ cutoff)\n"
-                  f"Pearson R² = {r2_all:.4f} (all shared)\n"
-                  f"n = {len(shared_keys):,} shared variants (AF > 0 in both)",
-                  transform=ax_a.transAxes, va="top", ha="left", fontsize=5.8,
-                  bbox=dict(boxstyle="round,pad=0.35", facecolor="white", 
-                            edgecolor=COLOUR_GRID, alpha=0.9))
-        
+                  f"Pearson R² = {r2_all:.4f}\n"
+                  f"n = {len(shared_keys):,} shared variants (AF > 0)",
+                  transform=ax_a.transAxes, va="top", ha="left", fontsize=5.8)
+
         ax_a.set_xscale("log")
         ax_a.set_yscale("log")
         ax_a.set_xlim(lower * 0.8, upper * 1.25)
@@ -1294,12 +1283,12 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     else:
         ax_a.text(0.5, 0.5, "No shared variants with AF > 0", ha="center", va="center",
                   transform=ax_a.transAxes)
-        
+
     ax_a.set_xlabel("Reference panel allele frequency (log scale)")
     ax_a.set_ylabel("NIPT imputed allele frequency (log scale)")
     for side in ("top", "right"):
         ax_a.spines[side].set_visible(False)
-        
+
     ax_a.legend(loc="lower right", fontsize=5.8, frameon=True)
 
     # Panel B: imputation recovery by reference minor allele count.
@@ -1331,21 +1320,21 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
     x_positions = np.arange(len(recovery_labels))
     bars = ax_b.bar(x_positions, np.asarray(recovery_rates) * 100.0,
                     color=COLOUR_PASS, edgecolor="white", linewidth=0.7, zorder=2)
-    
+
     for bar, (hits, total) in zip(bars, recovery_counts):
         ax_b.text(bar.get_x() + bar.get_width() / 2.0,
                   bar.get_height() + 1.5, f"{hits}/{total}",
                   ha="center", va="bottom", fontsize=6.5)
-        
+
     ax_b.set_xticks(x_positions)
     ax_b.set_xticklabels(recovery_labels)
     ax_b.set_xlabel("Reference-panel minor allele count (MAC)")
     ax_b.set_ylabel("NIPT imputation recovery rate (%)")
-    
+
     # Background gridlines are on Nature's avoid list; ticks carry the values.
     for side in ("top", "right"):
         ax_b.spines[side].set_visible(False)
-    
+
     if recovery_counts and sum(total for _, total in recovery_counts) > 0:
         overall_hits = sum(hits for hits, _ in recovery_counts)
         overall_total = sum(total for _, total in recovery_counts)
@@ -1751,7 +1740,6 @@ def main() -> None:
                  pops, tag_af_by_pop, kgp_samples, fst_tag, region_start, region_end, chrom,
                  gene_exons)
     plot_figure2(figure2, ref_cohort.variants, nipt_cohort.variants, tag_keys,
-                 ref_cohort.n_samples, float(args.min_ac),
                  f"{chrom}:{region_start:,}-{region_end:,}")
 
     log(f"Wrote {tag_table}")
