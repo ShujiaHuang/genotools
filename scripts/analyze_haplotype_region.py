@@ -1058,6 +1058,17 @@ def _panel_gene(ax, tag_infos: Sequence[VariantInfo], exons: Sequence[GeneExon],
     ax.set_xlabel(f"{chrom}:{region_start:,}-{region_end:,} position (Mb, GRCh38)")
 
 
+def mean_pairwise_r2(tag_r2: np.ndarray) -> float:
+    """Mean of the unique off-diagonal pairwise LD r2 values (NaN when there is none)."""
+    matrix = np.asarray(tag_r2, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[0] < 2:
+        return float("nan")
+
+    values = matrix[np.triu_indices(matrix.shape[0], k=1)]
+    values = values[np.isfinite(values)]
+    return float(values.mean()) if values.size else float("nan")
+
+
 def _panel_ld(ax, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray) -> None:
     """Panel B: lower-triangle LD r2 heatmap of the captured tag-variant set."""
     n_tags = len(tag_infos)
@@ -1075,11 +1086,17 @@ def _panel_ld(ax, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray) -> None:
     masked = np.ma.array(data, mask=mask)
     # "auto" rather than "equal": a forced square would leave the heatmap
     # shorter than panel C and break the shared top edge of the row.
-    image = ax.imshow(masked, cmap="magma", vmin=0.0, vmax=1.0, origin="lower",
-                      interpolation="nearest", aspect="auto")
+    image = ax.imshow(masked, cmap="magma", vmin=0.0, vmax=1.0, origin="lower", interpolation="nearest", aspect="auto")
     colorbar = ax.figure.colorbar(image, ax=ax, fraction=0.046, pad=0.03)
     colorbar.set_label("Pairwise LD r²", fontsize=7)
     colorbar.ax.tick_params(labelsize=7)
+
+    # Masking the upper triangle leaves that corner blank, so the block mean can
+    # sit there at a readable size without covering a single cell.
+    mean_r2 = mean_pairwise_r2(tag_r2)
+    ax.text(0.03, 0.97,
+            f"Mean LD r² = {mean_r2:.3f}" if np.isfinite(mean_r2) else "Mean LD r² = n/a",
+            transform=ax.transAxes, ha="left", va="top", fontsize=7)
 
     # Evenly spread a fixed number of ticks: appending the last index to a
     # regular grid leaves the final two labels only a hair apart at 183 mm.
