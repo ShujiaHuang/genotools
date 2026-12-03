@@ -30,6 +30,11 @@ Outputs (all under --out-prefix):
                          inclusive, target_chrom names the contig, and est_cnv_truncated
                          flags a boundary that ran into the edge of the scan window
   .candidates.tsv        the subset called DEL/DUP and not flagged as high noise
+  .summary.tsv           cohort-level carrier rate of the DEL and DUP calls: k, the
+                         Clopper-Pearson 95% CI of k/n and the called interval envelope,
+                         one row per direction (tier CNV_DEL / CNV_DUP). Same statistic
+                         columns as calc_carrier_rate.py --summary-out, so a table that
+                         quotes a carrier rate does not have to recount this one.
   .high_noise.tsv        samples above --max-flanking-mad (written only when the gate is on)
   .segments.tsv          every contiguous abnormal run of every QC-passing sample across
                          the whole scan window, so events outside the target stay visible
@@ -49,6 +54,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pysam
+
+# The exact binomial CI has one definition in this repository: calc_carrier_rate.py is the
+# program that publishes carrier rates, so its Clopper-Pearson helper is imported instead
+# of being written a second time here (both scripts live in the same directory).
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from calc_carrier_rate import clopper_pearson_ci  # noqa: E402
 
 # Built-in target: PTEN (10q23.31) on GRCh38, used only when --target is omitted. Any
 # other locus is one region string away, e.g. --target chr17:41190000-41310000.
@@ -1108,6 +1121,16 @@ SEGMENT_COLUMNS = [
     "in_target", "noise_status", "truncated_left", "truncated_right",
 ]
 
+# Cohort-level summary of the candidate list, one row per call direction. The statistic
+# columns mirror calc_carrier_rate.py --summary-out exactly so a downstream table reads a
+# carrier rate from either program with the same code; interval_start/interval_end are the
+# envelope of the called events (min start, max end) and are NA when nothing was called.
+CNV_SUMMARY_COLUMNS = [
+    "tier", "n_variants", "n_samples", "unique_carriers", "carrier_rate",
+    "carrier_rate_pct", "ci95_lower", "ci95_upper", "ci95_pct_range", "ci_type",
+    "interval_start", "interval_end",
+]
+
 
 def qc_failed_row(
     sid: str, chrom: str, status: str, library_reads: int, library_source: str,
@@ -1140,6 +1163,53 @@ def write_report(path: Path, rows: List[Dict[str, object]], columns: Optional[Li
         writer = csv.DictWriter(fh, fieldnames=columns or ALL_COLUMNS, delimiter="\t")
         writer.writeheader()
         writer.writerows(rows)
+
+
+def as_int(value: object) -> Optional[int]:
+    """Integer value of a table cell, None for 'NA' / anything non-numeric."""
+    text = str(value).strip()
+    return int(text) if re.fullmatch(r"-?\d+", text) else None
+
+
+def cnv_summary_rows(candidate_rows: List[Dict[str, object]],
+                     n_samples: int) -> List[Dict[str, str]]:
+    """Carrier rate of the DEL and DUP calls, with the Clopper-Pearson CI of k/n.
+
+    ``k`` counts the samples in the candidate table for that direction (one row per
+    sample), so the rate is over the QC-passing samples the cohort was evaluated on
+    (``n_samples``), not over the larger input list. ``interval_start`` / ``interval_end``
+    are the envelope of those calls, which is the locus a summary table should quote.
+    """
+    rows: List[Dict[str, str]] = []
+    for call in ("DEL", "DUP"):
+        called = [row for row in candidate_rows
+                  if str(row.get("cnv_call", "")).strip().upper() == call]
+        spans: List[Tuple[int, int]] = []
+        for row in called:
+            start = as_int(row.get("est_cnv_start"))
+            end = as_int(row.get("est_cnv_end"))
+            if start is not None and end is not None:
+                spans.append((min(start, end), max(start, end)))
+
+        k = len(called)
+        rate = k / n_samples if n_samples else 0.0
+        ci_lo, ci_hi, ci_type = clopper_pearson_ci(k, n_samples)
+        rows.append({
+            "tier": f"CNV_{call}",
+            # One call is one event, so the event count equals the carrier count.
+            "n_variants": str(k),
+            "n_samples": str(n_samples),
+            "unique_carriers": str(k),
+            "carrier_rate": f"{rate:.6f}",
+            "carrier_rate_pct": f"{rate * 100:.4f}%",
+            "ci95_lower": f"{ci_lo:.6f}",
+            "ci95_upper": f"{ci_hi:.6f}",
+            "ci95_pct_range": f"{ci_lo * 100:.4f}%-{ci_hi * 100:.4f}%",
+            "ci_type": ci_type,
+            "interval_start": str(min(s for s, _ in spans)) if spans else "NA",
+            "interval_end": str(max(e for _, e in spans)) if spans else "NA",
+        })
+    return rows
 
 
 def print_status_summary(statuses: List[str]) -> None:
@@ -1593,6 +1663,18 @@ def main() -> None:
 
     write_report(all_out, report_rows)
     write_report(cand_out, candidate_rows)
+
+    # The carrier rate of the calls themselves, so a summary table never has to recount
+    # the per-sample candidate list. Always written, like the candidate table.
+    sum_out = Path(f"{args.out_prefix}.summary.tsv")
+    summary_rows = cnv_summary_rows(candidate_rows, n_valid)
+    write_report(sum_out, summary_rows, columns=CNV_SUMMARY_COLUMNS)
+    for row in summary_rows:
+        print(f"[SUMMARY] {row['tier']}: {row['unique_carriers']}/{row['n_samples']} "
+              f"({row['carrier_rate_pct']}, 95% CI: {row['ci95_pct_range']})",
+              file=sys.stderr)
+
+    print(f"[INFO] Per-direction carrier rate written to {sum_out}", file=sys.stderr)
 
     # Always written, table header included: a downstream reader must not have to tell
     # 'no abnormal run anywhere' apart from 'this run produced no such file'.
