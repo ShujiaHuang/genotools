@@ -1262,8 +1262,8 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
         if np.any(tag_mask):
             # The accent hue links the tag variants to the MAC threshold they were selected
             # by; the diamond outline keeps them distinct from the blue points beneath.
-            ax_a.scatter(ref_af[tag_mask], nipt_af[tag_mask], s=42, marker="D",
-                         facecolors="none", edgecolors=COLOUR_ACCENT, linewidths=1.1,
+            ax_a.scatter(ref_af[tag_mask], nipt_af[tag_mask], s=30, marker="D", alpha=0.5,
+                         facecolors="none", edgecolors=COLOUR_ACCENT, linewidths=0.6,
                          label="Haplotype tag variants", zorder=5)
             
         lower = max(float(min(ref_af.min(), nipt_af.min())), 1e-6)
@@ -1272,19 +1272,21 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
         r2_above = _pearson_r2(np.log10(ref_af[above]), np.log10(nipt_af[above]))
         r2_all = _pearson_r2(np.log10(ref_af), np.log10(nipt_af))
         ax_a.axvline(threshold_af, color=COLOUR_ACCENT, ls=":", lw=1.0)
-        if np.isfinite(threshold_af):
-            ax_a.text(threshold_af * 1.06, lower * 1.5,
-                      f"MAC={int(min_ac)} (AF={threshold_af * 100:.3f}%)",
-                      rotation=90, va="bottom", ha="left", fontsize=5.8,
-                      color=COLOUR_ACCENT)
+        
+        # if np.isfinite(threshold_af):
+        #     ax_a.text(threshold_af * 1.06, lower * 1.5,
+        #               f"MAC={int(min_ac)} (AF={threshold_af * 100:.3f}%)",
+        #               rotation=90, va="bottom", ha="left", fontsize=5.8,
+        #               color=COLOUR_ACCENT)
             
         ax_a.text(0.03, 0.97,
                   f"Pearson R² = {r2_above:.4f} (AF ≥ cutoff)\n"
                   f"Pearson R² = {r2_all:.4f} (all shared)\n"
                   f"n = {len(shared_keys):,} shared variants (AF > 0 in both)",
                   transform=ax_a.transAxes, va="top", ha="left", fontsize=5.8,
-                  bbox=dict(boxstyle="round,pad=0.35", facecolor="white",
+                  bbox=dict(boxstyle="round,pad=0.35", facecolor="white", 
                             edgecolor=COLOUR_GRID, alpha=0.9))
+        
         ax_a.set_xscale("log")
         ax_a.set_yscale("log")
         ax_a.set_xlim(lower * 0.8, upper * 1.25)
