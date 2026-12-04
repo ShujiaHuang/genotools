@@ -47,6 +47,7 @@ import argparse
 import csv
 import re
 import sys
+import warnings
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
@@ -80,6 +81,17 @@ REGION_RE = re.compile(r"^([^:\s]+)(?::([\d,]+)(?:-([\d,]+))?)?$")
 # than the target (~16 Mb vs ~110 kb for PTEN), so a bin-level event is invisible on a
 # full-window axis; the figures therefore show both views.
 PLOT_FLANK_BP = 1_000_000
+
+# Publication style shared by both figure builders, mirroring plot_figure1 in
+# analyze_haplotype_region.py: 7-pt body text, 0.8-pt rules, TrueType (42) embedding
+# and 300-dpi output. Applied through rcParams so every panel keeps the same sizes.
+PUBLICATION_STYLE = {
+    "font.family": "DejaVu Sans",
+    "font.size": 7,
+    "axes.linewidth": 0.8,
+    "pdf.fonttype": 42,
+    "savefig.dpi": 300,
+}
 
 # Copy-ratio gates: a Z-score tail alone is not enough to call a CNV, the mean copy
 # ratio of the target bins has to move at least this far as well.
@@ -744,6 +756,7 @@ def plot_sample(
     """
     centres_mb = (bin_starts + bin_ends) / 2e6
     target_lo_mb, target_hi_mb = target_start / 1e6, target_end / 1e6
+    plt.rcParams.update(PUBLICATION_STYLE)
 
     centre = (target_start + target_end) // 2
     zoom_lo = max(int(bin_starts[0]), centre - PLOT_FLANK_BP)
@@ -761,14 +774,16 @@ def plot_sample(
         event_mb = (est_start / 1e6, est_end / 1e6)
 
     fig, (ax_all, ax_cr, ax_z) = plt.subplots(
-        3, 1, figsize=(10, 8.5), gridspec_kw={"height_ratios": [1.0, 1.1, 0.9]}
+        3, 1, figsize=(7.2, 6.85), gridspec_kw={"height_ratios": [1.0, 1.1, 0.9]}
     )
+    # Unlike the cohort overview this figure keeps its suptitle: the sample id, the call
+    # and the per-sample metrics it carries have no other place in the three panels.
     fig.suptitle(
         f"{row['sample_id']}  {call}  |  {chrom}:{target_start}-{target_end}  |  "
         f"CR {row['target_mean_copy_ratio']}  mean Z {row['target_mean_zscore']}  "
         f"peak Z {row['target_peak_zscore']}  |  {row['library_reads']} reads "
         f"({row['library_norm_source']})",
-        fontsize=9,
+        fontsize=7,
     )
 
     # 1) whole window: arm-level shifts are visible, the target itself is a hairline
@@ -780,7 +795,7 @@ def plot_sample(
         ax_all.axvline(edge, color="orange", lw=0.8)
     ax_all.set_ylabel("copy ratio")
     ax_all.set_title(f"scan window {chrom}:{int(bin_starts[0])}-{int(bin_ends[-1])}",
-                     fontsize=8, loc="left")
+                     fontsize=7, loc="left")
 
     def draw_zoom(ax: Any, values: np.ndarray, color: str) -> None:
         ax.plot(zoom_x, values[in_zoom], marker="o", ms=2.5, lw=0.9, color=color)
@@ -799,11 +814,11 @@ def plot_sample(
         ax_cr.annotate(
             f"{call} {est_start:,}-{est_end:,} ({int(row['est_cnv_size_bp']) / 1000:.1f} kb)",
             xy=(event_mb[0], 1.0), xytext=(4, 8), textcoords="offset points",
-            fontsize=8, color=event_color,
+            fontsize=7, color=event_color,
         )
     
     ax_cr.set_ylabel("copy ratio")
-    ax_cr.set_title(f"target +/- {PLOT_FLANK_BP / 1e6:g} Mb", fontsize=8, loc="left")
+    ax_cr.set_title(f"target +/- {PLOT_FLANK_BP / 1e6:g} Mb", fontsize=7, loc="left")
 
     # 3) zoomed Z-score of the same bins
     draw_zoom(ax_z, z_row, "#1f77b4")
@@ -813,10 +828,28 @@ def plot_sample(
 
     ax_z.set_ylabel("Z-score")
     ax_z.set_xlabel(f"position on {chrom} (Mb)")
-    ax_z.set_title(f"threshold |Z| >= {z_thresh:g}", fontsize=8, loc="left")
+    ax_z.set_title(f"threshold |Z| >= {z_thresh:g}", fontsize=7, loc="left")
 
+    # Journals keep axis lines and tick marks but not the boxed frame.
+    for ax in (ax_all, ax_cr, ax_z):
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+
+    # The top strip holds the suptitle and the panel letters; the letters are anchored
+    # to the y-axis label edge after the layout is final, shared across the three
+    # stacked panels so a/b/c sit on one vertical line.
     fig.tight_layout(rect=(0, 0, 1, 0.97))
-    fig.savefig(out_path, dpi=150)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    edges = [edge for edge in
+             (_label_left_edge(ax, renderer) for ax in (ax_all, ax_cr, ax_z))
+             if edge is not None]
+    if edges:
+        anchor = min(edges)
+        for ax, letter in ((ax_all, "a"), (ax_cr, "b"), (ax_z, "c")):
+            _panel_letter(ax, letter, anchor)
+
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
 
 
@@ -887,6 +920,29 @@ def mark_offscale(
     return n_off
 
 
+def _label_left_edge(ax: Any, renderer: Any) -> Optional[float]:
+    """Left edge (display units) of the y-axis label, or None when it has none."""
+    if not ax.get_ylabel():
+        return None
+    return float(ax.yaxis.label.get_window_extent(renderer).x0)
+
+
+def _panel_letter(ax: Any, letter: str, left_px: float) -> None:
+    """Write a bold, upright, lowercase panel letter above the axes.
+
+    Same treatment as plot_figure1 in analyze_haplotype_region.py: Nature Portfolio
+    asks for 8-pt bold lowercase letters (a, b, c). The letter hangs from the left
+    edge of the panel's y-axis label rather than from the axes frame, so it marks the
+    start of the whole panel (labels, ticks and data). ``left_px`` is passed in display
+    coordinates so several panels can share one vertical line.
+    """
+    letter_x = float(ax.transAxes.inverted().transform((left_px, 0.0))[0])
+    ax.annotate(letter, xy=(letter_x, 1.0), xycoords="axes fraction",
+                xytext=(0, 6), textcoords="offset points",
+                fontsize=8, fontweight="bold", ha="left", va="bottom",
+                color="#4D4D4D", annotation_clip=False)
+
+
 def plot_cohort_overview(
     plt: Any,
     out_path: Path,
@@ -936,11 +992,15 @@ def plot_cohort_overview(
 
     centres_mb = (bin_starts + bin_ends) / 2e6
     n_cols = len(centres_mb)
-    fig = plt.figure(figsize=(13, 8.5))
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.35, 1.0])
+    # Publication style (see PUBLICATION_STYLE): the canvas is no wider than the 183 mm
+    # Nature Portfolio double column and bbox_inches="tight" trims the empty page.
+    plt.rcParams.update(PUBLICATION_STYLE)
+    fig = plt.figure(figsize=(7.2, 7.6))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1.0], hspace=0.30, wspace=0.40)
     ax_hm, ax_rank, ax_qc = fig.add_subplot(gs[0, :]), fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
-    fig.suptitle(f"{title}  |  {chrom}:{target_start}-{target_end}  |  "
-                 f"{n} QC-passing sample(s), {n_cand} candidate(s)", fontsize=10)
+    # No suptitle: the cohort id, the locus and the sample counts belong to the caption,
+    # and the 8-pt panel letters open the three panels instead (see the end of the
+    # function). 'title' stays in the signature because callers pass it.
 
     # 1) heatmap: samples x bins, ordered by target copy ratio
     cmap = plt.get_cmap("RdBu_r")
@@ -976,7 +1036,7 @@ def plot_cohort_overview(
     ax_hm.set_xlabel(f"position on {chrom} (Mb)")
     ax_hm.set_ylabel(f"samples, sorted by target copy ratio (n={n})")
     ax_hm.set_title("copy ratio; the target region sits between the dashed lines",
-                    fontsize=9, loc="left")
+                    fontsize=7, loc="left")
     cbar = fig.colorbar(im, ax=ax_hm, fraction=0.03, pad=0.01)
     cbar.set_label("copy ratio (clipped at 0.5/1.5)")
 
@@ -1047,7 +1107,7 @@ def plot_cohort_overview(
         if n_off:
             rank_title += f"; {n_off} off-scale sample(s)"
             
-    ax_rank.set_title(rank_title, fontsize=9, loc="left")
+    ax_rank.set_title(rank_title, fontsize=7, loc="left")
 
     # 3) quality context: an outlier copy ratio inside a noisy sample is not a CNV
     ax_qc.scatter(flank_mad[clean_mask], target_cr[clean_mask], s=12,
@@ -1084,8 +1144,8 @@ def plot_cohort_overview(
 
     ax_qc.set_xlabel("flanking MAD of the copy ratio")
     ax_qc.set_ylabel("target mean copy ratio")
-    ax_qc.set_title("significance vs noise: high and far right = noisy, not a CNV",
-                    fontsize=9, loc="left")
+    ax_qc.set_title("significance vs noise: high and far right =\nnoisy, not a CNV",
+                    fontsize=7, loc="left")
     for label, colour in (("NORMAL", "#999999"), ("DEL", "#d62728"), ("DUP", "#1f77b4")):
         ax_qc.scatter([], [], s=14, c=colour, label=label)
     if noisy_mask.any():
@@ -1097,8 +1157,41 @@ def plot_cohort_overview(
         ax_qc.set_ylim(*cr_range)
         mark_offscale(ax_qc, flank_mad, target_cr, ax_qc.get_xlim(), cr_range)
 
-    fig.tight_layout(rect=(0, 0, 1, 0.96))
-    fig.savefig(out_path, dpi=150)
+    # Journals keep axis lines and tick marks but not the boxed frame; the heatmap is
+    # still bounded by its own left/bottom rules and the colour cells themselves.
+    for ax in (ax_hm, ax_rank, ax_qc):
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+
+    # The top strip holds the per-axes titles and the panel letters; without it
+    # tight_layout would push the axes to the canvas edge and clip the letters.
+    # The colorbar's make_axes gives the heatmap and the bar a shared sub-gridspec, which
+    # tight_layout reports as 'not compatible' even though it places the three panels
+    # correctly (positions checked with get_window_extent); silence just that notice.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message="This figure includes Axes that are not compatible with tight_layout",
+        )
+        fig.tight_layout(rect=(0, 0, 1, 0.96))
+    # Letters go on last: their anchor is the left edge of a y-axis label, which only
+    # exists once the layout is final. A letter must never drift into the neighbouring
+    # column, so the two left-column panels share one edge (the broader label) and the
+    # right-hand panel hangs from its own label; a panel without a label would borrow
+    # its column's edge. That keeps a/b on one vertical line and c next to its axes.
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    left_edges = [edge for edge in
+                  (_label_left_edge(ax, renderer) for ax in (ax_hm, ax_rank))
+                  if edge is not None]
+    left_column = min(left_edges) if left_edges else None
+    qc_edge = _label_left_edge(ax_qc, renderer)
+    for ax, letter, anchor in ((ax_hm, "a", left_column), (ax_rank, "b", left_column),
+                               (ax_qc, "c", qc_edge if qc_edge is not None else left_column)):
+        if anchor is not None:
+            _panel_letter(ax, letter, anchor)
+
+    fig.savefig(out_path, bbox_inches="tight", pad_inches=0.02)
     plt.close(fig)
 
 
