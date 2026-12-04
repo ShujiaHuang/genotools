@@ -408,6 +408,22 @@ def clin_sig_terms(ann: Dict[str, str]) -> List[str]:
     return [t.strip() for t in re.split(r"[&;,]", raw) if t.strip()] if raw else []
 
 
+def is_plp_clean(sig: Any) -> bool:
+    """Pathogenic / likely pathogenic, excluding benign and conflicting records.
+
+    Matching is by substring because ClinVar also emits combined values
+    (``benign/likely_benign``, ``pathogenic/likely_pathogenic``), which an exact
+    token test would miss.  ``pathogenicity`` inside a conflicting label never
+    reaches the last step: conflicting is rejected first.
+    """
+    terms = [t.strip().lower() for t in re.split(r"[&;,]", str(sig or "")) if t.strip()]
+    if any("benign" in t for t in terms):
+        return False
+    if any("conflicting" in t for t in terms):
+        return False
+    return any("pathogenic" in t for t in terms)
+
+
 def classify_region_variant(
     ann: Dict[str, str],
     vep_filter: Optional[Set[str]],
@@ -424,6 +440,14 @@ def classify_region_variant(
       TIER1_CLINVAR          - has ClinVar ID or CLIN_SIG annotation
       TIER2_HIGH_IMPACT_PLOF - VEP IMPACT=HIGH and not benign-only
       ALL_ANNOTATED          - other annotated variants
+
+    TIER1_CLINVAR is deliberately wide: it also holds benign / common
+    polymorphisms, so its carrier count approaches the whole cohort.  The
+    summary therefore also publishes TIER1_PLP, the subset that is pathogenic /
+    likely pathogenic without benign or conflicting terms.  That is the only
+    place a unique P/LP carrier count can be recovered, because it needs the
+    per-sample genotypes; a consumer holding just the variant table cannot
+    re-derive it.
     """
     if not ann:
         return None
@@ -487,6 +511,7 @@ def build_dynamic_target(akey: AlleleKey, ann: Dict[str, str], tier: str, used_i
         "exon": (f"Exon {exon}" if exon != "NA" else "NA"),
         "variant_tier": tier, 
         "phenotype_group": f"CLIN_SIG:{sig}",
+        "clin_sig": sig,
     }
 
 
@@ -608,6 +633,7 @@ def main() -> None:
 
     uniq_carriers: Set[str] = set()
     tier1_carriers: Set[str] = set()
+    tier1_plp_carriers: Set[str] = set()
     tier2_carriers: Set[str] = set()
     all_annotated_carriers: Set[str] = set()
     seen_records: Set[Tuple[str, int, str, str]] = set()
@@ -650,6 +676,13 @@ def main() -> None:
                         uniq_carriers.add(s)
                         if tgt["variant_tier"] == "TIER1_CLINVAR":
                             tier1_carriers.add(s)
+                            # TIER1_CLINVAR alone is too wide for the published
+                            # P/LP row: it also holds benign / common polymorphisms,
+                            # so almost every sample counts.  Recover the unique
+                            # P/LP carriers here, where the per-sample genotypes
+                            # still exist.
+                            if is_plp_clean(tgt.get("clin_sig")):
+                                tier1_plp_carriers.add(s)
                         elif tgt["variant_tier"] == "TIER2_HIGH_IMPACT_PLOF":
                             tier2_carriers.add(s)
                         elif tgt["variant_tier"] == "ALL_ANNOTATED":
@@ -754,6 +787,7 @@ def main() -> None:
     # --- Tier-level aggregate summary ---
     tier_carriers = {
         "TIER1_CLINVAR": tier1_carriers,
+        "TIER1_PLP": tier1_plp_carriers,
         "TIER2_HIGH_IMPACT_PLOF": tier2_carriers,
         "ALL_ANNOTATED": all_annotated_carriers,
     }
@@ -764,6 +798,10 @@ def main() -> None:
     tier_variant_counts: Dict[str, int] = {}
     for t in target_list:
         tier_variant_counts[t["variant_tier"]] = tier_variant_counts.get(t["variant_tier"], 0) + 1
+    tier_variant_counts["TIER1_PLP"] = sum(
+        1 for t in target_list
+        if t["variant_tier"] == "TIER1_CLINVAR" and is_plp_clean(t.get("clin_sig"))
+    )
 
     summary_rows: List[Dict[str, str]] = []
     for tier_name, carriers in tier_carriers.items():
