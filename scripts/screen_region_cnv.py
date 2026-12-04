@@ -1037,8 +1037,7 @@ def plot_cohort_overview(
 
     ax_hm.set_xlabel(f"position on {chrom} (Mb)")
     ax_hm.set_ylabel(f"samples, sorted by target copy ratio (n={n})")
-    ax_hm.set_title("copy ratio; the target region sits between the dashed lines",
-                    fontsize=7, loc="left")
+    ax_hm.set_title("copy ratio; the target region sits between the dashed lines", fontsize=7, loc="left")
     cbar = fig.colorbar(im, ax=ax_hm, fraction=0.03, pad=0.01)
     cbar.set_label("copy ratio (clipped at 0.5/1.5)")
 
@@ -1088,7 +1087,8 @@ def plot_cohort_overview(
                 ax_rank.annotate(
                     f"{sid} ({call}, {value:.2f})", xy=(rank, value),
                     xytext=(0, dy), textcoords="offset points",
-                    ha=ha, fontsize=6, color=call_colours[call], annotation_clip=True,
+                    ha=ha, fontsize=6, color=call_colours[call],
+                    annotation_clip=True
                 )
                 
     if len(labelled) < n_cand:
@@ -1118,6 +1118,7 @@ def plot_cohort_overview(
     if noisy_mask.any():
         ax_qc.scatter(flank_mad[noisy_mask], target_cr[noisy_mask], s=14, marker="^",
                       facecolors="none", edgecolors="#b8860b", linewidths=0.9)
+
     ax_qc.axhline(1.0, color="black", lw=0.8)
     for gate in (DEL_COPY_RATIO_MAX, DUP_COPY_RATIO_MIN):
         ax_qc.axhline(gate, color="#d62728", lw=0.7, ls="--")
@@ -1153,15 +1154,14 @@ def plot_cohort_overview(
 
     ax_qc.set_xlabel("flanking MAD of the copy ratio")
     ax_qc.set_ylabel("target mean copy ratio")
-    ax_qc.set_title("significance vs noise: high and far right =\nnoisy, not a CNV",
-                    fontsize=7, loc="left")
+    ax_qc.set_title("significance vs noise: high and far right =\nnoisy, not a CNV", fontsize=7, loc="left")
     for label, colour in (("NORMAL", "#999999"), ("DEL", "#d62728"), ("DUP", "#1f77b4")):
         ax_qc.scatter([], [], s=8, c=colour, label=label)
     if noisy_mask.any():
         ax_qc.scatter([], [], s=12, marker="^", facecolors="none", edgecolors="#b8860b",
-                      label="HIGH_MAD (noise gate)")
+                      label="HIGH_MAD (noise)")
 
-    ax_qc.legend(loc="upper right", fontsize=6, frameon=False)
+    ax_qc.legend(loc="upper left", fontsize=6, frameon=False)
     if cr_range:
         ax_qc.set_ylim(*cr_range)
         mark_offscale(ax_qc, flank_mad, target_cr, ax_qc.get_xlim(), cr_range)
