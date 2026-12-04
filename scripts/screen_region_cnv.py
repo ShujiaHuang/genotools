@@ -992,10 +992,12 @@ def plot_cohort_overview(
 
     centres_mb = (bin_starts + bin_ends) / 2e6
     n_cols = len(centres_mb)
-    # Publication style (see PUBLICATION_STYLE): the canvas is no wider than the 183 mm
-    # Nature Portfolio double column and bbox_inches="tight" trims the empty page.
+    # Publication style (see PUBLICATION_STYLE), but wider than the 183 mm Nature double
+    # column on purpose: at 1e5 samples the two bottom panels need the room, otherwise
+    # the log tick labels in (c) collide and the scatter collapses into a solid slab.
+    # bbox_inches="tight" still trims the empty page.
     plt.rcParams.update(PUBLICATION_STYLE)
-    fig = plt.figure(figsize=(7.2, 7.6))
+    fig = plt.figure(figsize=(9.0, 7.6))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1.0], hspace=0.30, wspace=0.40)
     ax_hm, ax_rank, ax_qc = fig.add_subplot(gs[0, :]), fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
     # No suptitle: the cohort id, the locus and the sample counts belong to the caption,
@@ -1068,7 +1070,7 @@ def plot_cohort_overview(
             last_pos = pos
 
     # 2) ranked target copy ratio: how far the outlier tail reaches beyond the cohort bulk
-    ax_rank.plot(np.arange(1, n + 1), cr_sorted, marker="o", ms=3, lw=0.6, color="#444444")
+    ax_rank.plot(np.arange(1, n + 1), cr_sorted, marker="o", ms=2, lw=0.6, color="#444444")
     ax_rank.axhline(1.0, color="black", lw=0.8)
     for gate in (DEL_COPY_RATIO_MAX, DUP_COPY_RATIO_MIN):
         ax_rank.axhline(gate, color="#d62728", lw=0.7, ls="--")
@@ -1076,7 +1078,7 @@ def plot_cohort_overview(
     stack = {"DEL": 0, "DUP": 0}  # stagger labels when two dots sit at nearly the same height
     for rank, (call, value, sid) in enumerate(zip(call_sorted, cr_sorted, sid_sorted), start=1):
         if call in call_colours:
-            ax_rank.plot(rank, value, marker="o", ms=5, color=call_colours[call])
+            ax_rank.plot(rank, value, marker="o", ms=4, color=call_colours[call])
             if rank - 1 in labelled and np.isfinite(value):
                 # keep the label inside the axes at both ends of the rank axis
                 ha = "left" if rank <= 2 else "right" if rank >= n - 1 else "center"
@@ -1110,10 +1112,11 @@ def plot_cohort_overview(
     ax_rank.set_title(rank_title, fontsize=7, loc="left")
 
     # 3) quality context: an outlier copy ratio inside a noisy sample is not a CNV
-    ax_qc.scatter(flank_mad[clean_mask], target_cr[clean_mask], s=12,
+    # s=4 keeps an 1e5-sample cloud readable; the former s=12 merged into one slab.
+    ax_qc.scatter(flank_mad[clean_mask], target_cr[clean_mask], s=4,
                   c=np.array(colours, dtype=object)[clean_mask], linewidths=0)
     if noisy_mask.any():
-        ax_qc.scatter(flank_mad[noisy_mask], target_cr[noisy_mask], s=26, marker="^",
+        ax_qc.scatter(flank_mad[noisy_mask], target_cr[noisy_mask], s=14, marker="^",
                       facecolors="none", edgecolors="#b8860b", linewidths=0.9)
     ax_qc.axhline(1.0, color="black", lw=0.8)
     for gate in (DEL_COPY_RATIO_MAX, DUP_COPY_RATIO_MIN):
@@ -1123,7 +1126,13 @@ def plot_cohort_overview(
     # A log axis only helps when the cohort's noise really spans orders of magnitude.
     log_axis = bool(finite_mad.size and float(finite_mad.max()) > 20 * float(finite_mad.min()))
     if log_axis:
+        # A log axis that keeps a label on every decade (and on some minor ticks) turns
+        # into an unreadable row at 1e5 samples: keep a handful of decade ticks, drop
+        # the minor labels, and let the wider canvas separate what is left.
+        from matplotlib.ticker import LogLocator, NullFormatter
         ax_qc.set_xscale("log")
+        ax_qc.xaxis.set_major_locator(LogLocator(base=10.0, numticks=4))
+        ax_qc.xaxis.set_minor_formatter(NullFormatter())
         
     if noisy_mask.any():  # same rule as the y axis: only the noise gate re-scales x
         if log_axis:
@@ -1147,9 +1156,9 @@ def plot_cohort_overview(
     ax_qc.set_title("significance vs noise: high and far right =\nnoisy, not a CNV",
                     fontsize=7, loc="left")
     for label, colour in (("NORMAL", "#999999"), ("DEL", "#d62728"), ("DUP", "#1f77b4")):
-        ax_qc.scatter([], [], s=14, c=colour, label=label)
+        ax_qc.scatter([], [], s=8, c=colour, label=label)
     if noisy_mask.any():
-        ax_qc.scatter([], [], s=20, marker="^", facecolors="none", edgecolors="#b8860b",
+        ax_qc.scatter([], [], s=12, marker="^", facecolors="none", edgecolors="#b8860b",
                       label="HIGH_MAD (noise gate)")
 
     ax_qc.legend(loc="upper right", fontsize=6, frameon=False)
