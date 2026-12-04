@@ -1051,19 +1051,21 @@ def plot_cohort_overview(
 
     # Label the candidates next to their dots. Many candidates in a big cohort sit in the
     # same rank tail, so keep every label only when they stay apart; otherwise always label
-    # the most extreme DEL/DUP and let the candidates table carry the full id list.
-    ranked_calls = [(pos, sid, call) for pos, (sid, call) in
-                    enumerate(zip(sid_sorted, call_sorted)) if call in call_colours]
+    # the most extreme DEL/DUP and let the candidates table carry the full id list. The
+    # labels never carry the sample id: this figure goes into the paper, where the clinical
+    # ids stay hidden (the anonymized supplementary table is where they are looked up).
+    ranked_calls = [(pos, call) for pos, call in
+                    enumerate(call_sorted) if call in call_colours]
     min_gap = max(3.0, 0.02 * n)
     extremes = set()
     for call in ("DEL", "DUP"):  # the most extreme candidate of each direction
-        positions = [pos for pos, _sid, c in ranked_calls if c == call]
+        positions = [pos for pos, c in ranked_calls if c == call]
         if positions:
             extremes.add(positions[0] if call == "DEL" else positions[-1])
 
     labelled: set = set()
     last_pos = -min_gap - 1
-    for pos, _sid, _call in ranked_calls:
+    for pos, _call in ranked_calls:
         if pos in extremes or pos - last_pos >= min_gap:
             labelled.add(pos)
             last_pos = pos
@@ -1075,7 +1077,7 @@ def plot_cohort_overview(
         ax_rank.axhline(gate, color="#d62728", lw=0.7, ls="--")
         
     stack = {"DEL": 0, "DUP": 0}  # stagger labels when two dots sit at nearly the same height
-    for rank, (call, value, sid) in enumerate(zip(call_sorted, cr_sorted, sid_sorted), start=1):
+    for rank, (call, value) in enumerate(zip(call_sorted, cr_sorted), start=1):
         if call in call_colours:
             ax_rank.plot(rank, value, marker="o", ms=4, color=call_colours[call])
             if rank - 1 in labelled and np.isfinite(value):
@@ -1085,7 +1087,7 @@ def plot_cohort_overview(
                 dy = (-11 - 10 * stack["DUP"]) if call == "DUP" else (11 + 10 * stack["DEL"])
                 stack[call] += 1
                 ax_rank.annotate(
-                    f"{sid} ({call}, {value:.2f})", xy=(rank, value),
+                    f"{call}, {value:.2f}", xy=(rank, value),
                     xytext=(0, dy), textcoords="offset points",
                     ha=ha, fontsize=6, color=call_colours[call],
                     annotation_clip=True
