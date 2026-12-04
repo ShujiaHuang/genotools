@@ -943,7 +943,7 @@ def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.nda
         header = ["chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
                   "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
         header.extend(f"af_{pop}" for pop in pop_columns)
-        header.append("mean_r2_to_core")
+        header.append("mean_r2_to_other_tags")
         writer.writerow(header)
 
         for index, info in enumerate(tag_infos):
@@ -1272,7 +1272,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
         # frame reads as a figure-internal footnote, which the journal style avoids.
         # Both lines are kept short so the text stops well before the y = x diagonal.
         ax_a.text(0.03, 0.97,
-                  f"Pearson R² = {r2_all:.4f}\n"
+                  f"Pearson R² = {r2_all:.3f}\n"
                   f"n = {len(shared_keys):,} shared variants (AF > 0)",
                   transform=ax_a.transAxes, va="top", ha="left", fontsize=5.8)
 
