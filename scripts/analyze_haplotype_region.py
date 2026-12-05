@@ -474,14 +474,18 @@ def _component_is_better(component: Sequence[int], current: Sequence[int],
     return (min(component) if component else sys.maxsize) < (min(current) if current else sys.maxsize)
 
 
-def largest_connected_component(r2: np.ndarray, infos: Sequence[VariantInfo],
-                                threshold: float) -> np.ndarray:
-    """Largest r2 >= threshold connected component (deterministic tie-breaking)."""
+def connected_components(r2: np.ndarray, threshold: float) -> List[List[int]]:
+    """Every r2 >= threshold connected component, seeded in ascending index order.
+
+    All components are returned so the caller can report the ones that were not
+    chosen: keeping only the largest silently presents one block as the region's
+    only haplotype, which is wrong whenever two independent blocks coexist.
+    """
     n_variants = r2.shape[0]
     adjacency = r2 >= threshold
     np.fill_diagonal(adjacency, False)
     visited = np.zeros(n_variants, dtype=bool)
-    best: List[int] = []
+    components: List[List[int]] = []
     for seed in range(n_variants):
         if visited[seed]:
             continue
@@ -495,7 +499,15 @@ def largest_connected_component(r2: np.ndarray, infos: Sequence[VariantInfo],
             if neighbours.size:
                 visited[neighbours] = True
                 stack.extend(int(value) for value in neighbours)
-        component.sort()
+        components.append(sorted(component))
+    return components
+
+
+def largest_connected_component(r2: np.ndarray, infos: Sequence[VariantInfo],
+                                threshold: float) -> np.ndarray:
+    """Largest r2 >= threshold connected component (deterministic tie-breaking)."""
+    best: List[int] = []
+    for component in connected_components(r2, threshold):
         if _component_is_better(component, best, infos):
             best = component
     return np.asarray(best, dtype=int)
@@ -533,6 +545,30 @@ def log_carrier_stats(label: str, stats: CarrierStats, n_tags: int) -> None:
         f"haplotypes are complete carriers ({stats.n_hom:,} HOM, {stats.n_het:,} HET; "
         f"{stats.n_carrier_samples:,} carrier samples); {stats.n_partial:,} potential "
         f"recombinant haplotype(s); haplotype frequency {stats.hap_frequency * 100:.3f}%.")
+
+
+def log_dosage_profile(label: str, tag_haplotypes: np.ndarray) -> None:
+    """Report how many tag alleles the accepted complete carriers actually carry.
+
+    The 0.80 cutoff admits haplotypes that miss up to 20% of the tag set, so the
+    dosage spread behind that cutoff is the in-run evidence for how pure the
+    captured block is; without it the haplotype frequency cannot be judged.
+    """
+    n_tags = tag_haplotypes.shape[0]
+    if n_tags == 0 or tag_haplotypes.shape[1] == 0:
+        return
+    counts = tag_haplotypes.sum(axis=0)
+    complete = counts[counts >= CORE_DOSAGE * n_tags]
+    if complete.size == 0:
+        return
+    exact = int((complete == n_tags).sum())
+    if exact == complete.size:
+        log(f"{label}: all {complete.size:,} complete carriers carry all {n_tags} tag alleles.")
+        return
+    short = complete[complete < n_tags]
+    log(f"{label}: {exact:,}/{complete.size:,} complete carriers carry all {n_tags} tag "
+        f"alleles; the other {short.size:,} carry {int(short.min())}-{int(short.max())} "
+        f"of {n_tags}.")
 
 
 def load_sample_list(path: Path) -> List[str]:
@@ -944,13 +980,18 @@ def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.nda
                   "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
         header.extend(f"af_{pop}" for pop in pop_columns)
         header.append("mean_r2_to_other_tags")
+        header.append("min_r2_to_other_tags")
         writer.writerow(header)
 
         for index, info in enumerate(tag_infos):
             if n_tags > 1:
                 mean_r2 = float((tag_r2[index].sum() - tag_r2[index, index]) / (n_tags - 1))
+                # The graph only guarantees r2 >= threshold between neighbours, so the
+                # weakest pair is the lower bound on how pure the captured block is.
+                min_r2 = float(np.delete(tag_r2[index], index).min())
             else:
                 mean_r2 = float("nan")
+                min_r2 = float("nan")
             nipt = nipt_variants.get(info.key)
             row: List[object] = [info.chrom, info.pos, info.rsid,
                                  vep_consequences.get(info.key, "NA"),
@@ -965,6 +1006,7 @@ def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.nda
                 row.append(_format_float(pair[0] / pair[1], 6)
                            if pair is not None and pair[1] > 0 else "NA")
             row.append(_format_float(mean_r2, 4))
+            row.append(_format_float(min_r2, 4))
             writer.writerow(row)
 
 
@@ -1592,12 +1634,40 @@ def main() -> None:
                  "check the region, allele counts and the VCF sample set.")
         
     r2 = pairwise_r2(candidate_hap)
+    components = connected_components(r2, args.r2_thresh)
     core_indices = largest_connected_component(r2, candidate_infos, args.r2_thresh)
     if core_indices.size == 0:
         sys.exit("[ERROR] No tag-variant connected component could be built.")
-    if core_indices.size == 1:
-        warn("Only one tag variant passed --r2-thresh; the haplotype call will be based on "
-             "that single site. Consider lowering --r2-thresh or widening the AC range.")
+
+    # Report every component, not just the chosen one: a region can hold two
+    # independent blocks, and silently dropping the runner-up would present one
+    # of them as the region's only haplotype.
+    sizes = sorted((len(component) for component in components), reverse=True)
+    log(f"LD graph: {len(candidate_infos):,} candidate variants, {len(components):,} "
+        f"component(s) at r2 >= {args.r2_thresh:.2f}; sizes {sizes[:6]}"
+        f"{' ...' if len(sizes) > 6 else ''}.")
+
+    if core_indices.size < 2:
+        sys.exit("[ERROR] Only one variant passes --r2-thresh; a single site is a SNP "
+                 "carrier call, not a haplotype. Lower --r2-thresh or widen --min-ac/--max-ac.")
+    if core_indices.size == 2:
+        warn("Only two tag variants form the haplotype; the 0.80/0.20 dosage cutoffs then "
+             "separate 2-of-2 from 1-of-2 only, so carrier and recombinant calls are coarse.")
+
+    captured = {int(index) for index in core_indices}
+    captured_start = min(candidate_infos[index].pos for index in captured)
+    captured_end = max(candidate_infos[index].pos for index in captured)
+    for component in components:
+        if len(component) < 2 or set(component) == captured:
+            continue
+        start = min(candidate_infos[index].pos for index in component)
+        end = max(candidate_infos[index].pos for index in component)
+        if start <= captured_end and end >= captured_start:
+            label = candidate_infos[component[0]].chrom
+            warn(f"A second {len(component)}-variant block ({label}:{start:,}-{end:,}) "
+                 f"overlaps the captured block ({label}:{captured_start:,}-{captured_end:,}) "
+                 f"but is not part of it; only the largest component is scored, so the "
+                 f"region may hold more than one haplotype.")
 
     order = sorted(range(core_indices.size),
                    key=lambda index: (candidate_infos[core_indices[index]].pos,
@@ -1617,6 +1687,7 @@ def main() -> None:
     
     stats_ref = carrier_stats(tag_hap_ref)
     log_carrier_stats("Reference panel", stats_ref, len(tag_infos))
+    log_dosage_profile("Reference panel", tag_hap_ref)
 
     clean_samples = (load_sample_list(args.clean_nipt_samples)
                      if args.clean_nipt_samples is not None else None)
@@ -1642,6 +1713,7 @@ def main() -> None:
     else:
         stats_nipt = carrier_stats(tag_hap_nipt)
         log_carrier_stats("NIPT cohort", stats_nipt, len(tag_keys))
+        log_dosage_profile("NIPT cohort", tag_hap_nipt)
 
     tag_table = Path(f"{out_prefix}.haplotype_tag_variants.tsv")
     fst_table = Path(f"{out_prefix}.fst_summary.tsv")
