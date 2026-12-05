@@ -929,12 +929,6 @@ def _label_left_edge(ax: Any, renderer: Any) -> Optional[float]:
 
 def _panel_letter(ax: Any, letter: str, left_px: float) -> None:
     """Write a bold, upright, lowercase panel letter above the axes.
-
-    Same treatment as plot_figure1 in analyze_haplotype_region.py: Nature Portfolio
-    asks for 8-pt bold lowercase letters (a, b, c). The letter hangs from the left
-    edge of the panel's y-axis label rather than from the axes frame, so it marks the
-    start of the whole panel (labels, ticks and data). ``left_px`` is passed in display
-    coordinates so several panels can share one vertical line.
     """
     letter_x = float(ax.transAxes.inverted().transform((left_px, 0.0))[0])
     ax.annotate(letter, xy=(letter_x, 1.0), xycoords="axes fraction",
@@ -1054,8 +1048,7 @@ def plot_cohort_overview(
     # the most extreme DEL/DUP and let the candidates table carry the full id list. The
     # labels never carry the sample id: this figure goes into the paper, where the clinical
     # ids stay hidden (the anonymized supplementary table is where they are looked up).
-    ranked_calls = [(pos, call) for pos, call in
-                    enumerate(call_sorted) if call in call_colours]
+    ranked_calls = [(pos, call) for pos, call in enumerate(call_sorted) if call in call_colours]
     min_gap = max(3.0, 0.02 * n)
     extremes = set()
     for call in ("DEL", "DUP"):  # the most extreme candidate of each direction
@@ -1094,8 +1087,7 @@ def plot_cohort_overview(
                 )
                 
     if len(labelled) < n_cand:
-        rank_title = (f"copy ratio by rank: {n_cand} candidates, extremes labelled\n"
-                      f"(full list in the candidates table)")
+        rank_title = (f"copy ratio by rank: {n_cand} candidates\n")
     else:
         rank_title = "copy ratio by rank: the tails are the candidates"
 
@@ -1156,9 +1148,10 @@ def plot_cohort_overview(
 
     ax_qc.set_xlabel("flanking MAD of the copy ratio")
     ax_qc.set_ylabel("target mean copy ratio")
-    ax_qc.set_title("significance vs noise: high and far right =\nnoisy, not a CNV", fontsize=7, loc="left")
+    ax_qc.set_title("significance vs noise: high and far right = noisy, not a CNV", fontsize=7, loc="left")
     for label, colour in (("NORMAL", "#999999"), ("DEL", "#d62728"), ("DUP", "#1f77b4")):
         ax_qc.scatter([], [], s=8, c=colour, label=label)
+
     if noisy_mask.any():
         ax_qc.scatter([], [], s=12, marker="^", facecolors="none", edgecolors="#b8860b",
                       label="HIGH_MAD (noise)")
@@ -1185,6 +1178,7 @@ def plot_cohort_overview(
             message="This figure includes Axes that are not compatible with tight_layout",
         )
         fig.tight_layout(rect=(0, 0, 1, 0.96))
+
     # Letters go on last: their anchor is the left edge of a y-axis label, which only
     # exists once the layout is final. A letter must never drift into the neighbouring
     # column, so the two left-column panels share one edge (the broader label) and the
@@ -1195,6 +1189,7 @@ def plot_cohort_overview(
     left_edges = [edge for edge in
                   (_label_left_edge(ax, renderer) for ax in (ax_hm, ax_rank))
                   if edge is not None]
+
     left_column = min(left_edges) if left_edges else None
     qc_edge = _label_left_edge(ax_qc, renderer)
     for ax, letter, anchor in ((ax_hm, "a", left_column), (ax_rank, "b", left_column),
