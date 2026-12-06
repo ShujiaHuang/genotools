@@ -42,11 +42,11 @@ python analyze_haplotype_region.py \
     -o haplotype_region
 
 Outputs (all prefixed by -o/--out-prefix):
-  .haplotype_tag_variants.tsv   tag-variant coordinates, reference/NIPT/1KGP AF and mean r2
-  .fst_summary.tsv          Hudson FST for the tag set and the region-wide union
-  .Figure1_LD_FST.pdf         gene model, LD heatmap, cross-cohort frequencies
+  .haplotype_tag_variants.tsv tag-variant coordinates, reference/NIPT/1KGP AF and mean r2
+  .fst_summary.tsv            FST for the tag set and the region-wide union
+  .Figure1_LD_FST.pdf         gene, LD heatmap, cross-cohort frequencies
   .Figure2_Concordance.pdf    AF concordance and imputation recovery curves
-  .Figure3_FST_Comparison.pdf cross-population Hudson FST and variant support
+  .Figure3_FST_Comparison.pdf cross-population FST and variant support
 """
 
 import argparse
@@ -954,6 +954,29 @@ def warn_uncalled_union_sites(uncalled: Dict[str, Set[VariantKey]],
          f"uncalled. Check the upstream call set. Examples: {', '.join(examples[:6])}.")
 
 
+def log_missing_fill(label: str, keys: Sequence[VariantKey],
+                     ref_counts: Dict[VariantKey, Tuple[int, int]],
+                     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
+                     pops: Sequence[str]) -> None:
+    """Report how many scored sites each side never recorded at all.
+
+    hudson_fst() fills a site missing from one side as AC=0/AN=2N, i.e. homozygous
+    reference, and a site that really is monomorphic for the reference allele is
+    numerically indistinguishable from a site that was never assayed there. These
+    counts are therefore exactly the sites where "not tested" is read as "no ALT",
+    the one assumption in the estimator that can only push FST upwards.
+    """
+    n_total = len(keys)
+    if n_total == 0:
+        return
+    n_ref = sum(1 for key in keys if key not in ref_counts)
+    per_pop = ", ".join(f"{pop} {sum(1 for key in keys if key not in kgp_counts[pop]):,}"
+                        for pop in pops if pop in kgp_counts)
+    log(f"{label}: {n_total:,} site(s); absent from the reference panel {n_ref:,} "
+        f"({n_ref / n_total:.1%}), from 1KGP {per_pop}; absent sites are scored as "
+        f"AC=0/AN=2N (homozygous reference).")
+
+
 def mean_sem(values: Sequence[Optional[float]]) -> Tuple[float, float]:
     array = np.asarray([value for value in values
                         if value is not None and np.isfinite(value)], dtype=np.float64)
@@ -1326,7 +1349,7 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
         ax_a.text(0.5, 0.5, "No shared variants with AF > 0", ha="center", va="center",
                   transform=ax_a.transAxes)
 
-    ax_a.set_xlabel("Reference panel allele frequency (log scale)")
+    ax_a.set_xlabel("BIGCS reference panel allele frequency (log scale)")
     ax_a.set_ylabel("NIPT imputed allele frequency (log scale)")
     for side in ("top", "right"):
         ax_a.spines[side].set_visible(False)
@@ -1370,25 +1393,12 @@ def plot_figure2(path: Path, ref_variants: Dict[VariantKey, VariantInfo],
 
     ax_b.set_xticks(x_positions)
     ax_b.set_xticklabels(recovery_labels)
-    ax_b.set_xlabel("Reference-panel minor allele count (MAC)")
+    ax_b.set_xlabel("BIGCS reference panel minor allele count (MAC)")
     ax_b.set_ylabel("NIPT imputation recovery rate (%)")
 
     # Background gridlines are on Nature's avoid list; ticks carry the values.
     for side in ("top", "right"):
         ax_b.spines[side].set_visible(False)
-
-    if recovery_counts and sum(total for _, total in recovery_counts) > 0:
-        overall_hits = sum(hits for hits, _ in recovery_counts)
-        overall_total = sum(total for _, total in recovery_counts)
-        # 先不用给出这个图例，用处不大
-        # ax_b.text(0.98, 0.97,
-        #           f"Overall {overall_hits}/{overall_total} ({overall_hits / overall_total * 100:.1f}%)",
-        #           transform=ax_b.transAxes, 
-        #           ha="right", 
-        #           va="top", 
-        #           fontsize=6.8,
-        #           bbox=dict(boxstyle="round,pad=0.3", facecolor="white",
-        #                     edgecolor=COLOUR_GRID, alpha=0.9))
 
     # Letters go on last so each one can sit flush with its own y-axis label.
     figure.canvas.draw()
@@ -1753,6 +1763,8 @@ def main() -> None:
         
         union_keys_list = sorted(union_keys, key=lambda key: (key[1], key[2], key[3]))
         warn_uncalled_union_sites(uncalled_kgp_sites, union_keys_list)
+        log_missing_fill("F_ST region_all", union_keys_list, ref_counts, kgp_counts, pops)
+        log_missing_fill("F_ST haplotype_tag_variants", tag_keys, ref_counts, kgp_counts, pops)
         for pop in pops:
             tag_result = hudson_fst(tag_keys, ref_counts, kgp_counts[pop],
                                     ref_cohort.n_samples, kgp_samples[pop])
