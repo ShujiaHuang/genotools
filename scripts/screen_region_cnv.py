@@ -32,9 +32,12 @@ Outputs (all under --out-prefix):
   .candidates.tsv        the subset called DEL/DUP and not flagged as high noise
   .summary.tsv           cohort-level carrier rate of the DEL and DUP calls: k, the
                          Clopper-Pearson 95% CI of k/n and the called interval envelope,
-                         one row per direction (tier CNV_DEL / CNV_DUP). Same statistic
-                         columns as calc_carrier_rate.py --summary-out, so a table that
-                         quotes a carrier rate does not have to recount this one.
+                         one row per direction (tier CNV_DEL / CNV_DUP). n is the
+                         evaluable cohort (QC passed and not flagged HIGH_MAD) and
+                         n_high_mad records what the gate removed, so both sides of k/n
+                         come from the same population. Same statistic columns as
+                         calc_carrier_rate.py --summary-out plus that audit column, so a
+                         table that quotes a carrier rate does not have to recount it.
   .high_noise.tsv        samples above --max-flanking-mad (written only when the gate is on)
   .segments.tsv          every contiguous abnormal run of every QC-passing sample across
                          the whole scan window, so events outside the target stay visible
@@ -1224,8 +1227,11 @@ SEGMENT_COLUMNS = [
 # columns mirror calc_carrier_rate.py --summary-out exactly so a downstream table reads a
 # carrier rate from either program with the same code; interval_start/interval_end are the
 # envelope of the called events (min start, max end) and are NA when nothing was called.
+# n_high_mad is the one column with no counterpart there: it is the audit trail of the
+# noise gate. n_samples already excludes those samples (see cnv_summary_rows), so without
+# the column a smaller denominator could not be told apart from a smaller cohort.
 CNV_SUMMARY_COLUMNS = [
-    "tier", "n_variants", "n_samples", "unique_carriers", "carrier_rate",
+    "tier", "n_variants", "n_samples", "n_high_mad", "unique_carriers", "carrier_rate",
     "carrier_rate_pct", "ci95_lower", "ci95_upper", "ci95_pct_range", "ci_type",
     "interval_start", "interval_end",
 ]
@@ -1271,14 +1277,24 @@ def as_int(value: object) -> Optional[int]:
 
 
 def cnv_summary_rows(candidate_rows: List[Dict[str, object]],
-                     n_samples: int) -> List[Dict[str, str]]:
+                     n_samples: int, n_high_mad: int = 0) -> List[Dict[str, str]]:
     """Carrier rate of the DEL and DUP calls, with the Clopper-Pearson CI of k/n.
 
     ``k`` counts the samples in the candidate table for that direction (one row per
-    sample), so the rate is over the QC-passing samples the cohort was evaluated on
-    (``n_samples``), not over the larger input list. ``interval_start`` / ``interval_end``
-    are the envelope of those calls, which is the locus a summary table should quote.
+    sample), and ``n_samples`` is the population those calls were drawn from: the
+    QC-passing samples minus the ones the noise gate moved out of the candidate list.
+    Both sides of the ratio share one domain -- a HIGH_MAD sample can never be a
+    numerator, so leaving it in the denominator would deflate the rate and, when every
+    sample is flagged, report 0% for a cohort that was never evaluated. ``n_high_mad``
+    records the removed count so a smaller denominator stays auditable; with the gate
+    off it is 0 and the arithmetic is the same as before.
+
+    0/0 has no confidence interval, so the rate and the CI columns are 'NA' with
+    ci_type 'undefined' rather than a fabricated 0%. ``interval_start`` /
+    ``interval_end`` are the envelope of those calls, which is the locus a summary
+    table should quote.
     """
+    defined = n_samples > 0
     rows: List[Dict[str, str]] = []
     for call in ("DEL", "DUP"):
         called = [row for row in candidate_rows
@@ -1291,19 +1307,28 @@ def cnv_summary_rows(candidate_rows: List[Dict[str, object]],
                 spans.append((min(start, end), max(start, end)))
 
         k = len(called)
-        rate = k / n_samples if n_samples else 0.0
-        ci_lo, ci_hi, ci_type = clopper_pearson_ci(k, n_samples)
+        if defined:
+            rate = k / n_samples
+            ci_lo, ci_hi, ci_type = clopper_pearson_ci(k, n_samples)
+        else:
+            # Nothing was evaluable, so there is no rate to quote. Writing 0% here would
+            # read as "no CNV in the cohort" instead of "nothing was evaluated".
+            rate = ci_lo = ci_hi = float("nan")
+            ci_type = "undefined"
         rows.append({
             "tier": f"CNV_{call}",
             # One call is one event, so the event count equals the carrier count.
             "n_variants": str(k),
             "n_samples": str(n_samples),
+            "n_high_mad": str(n_high_mad),
             "unique_carriers": str(k),
-            "carrier_rate": f"{rate:.6f}",
-            "carrier_rate_pct": f"{rate * 100:.4f}%",
-            "ci95_lower": f"{ci_lo:.6f}",
-            "ci95_upper": f"{ci_hi:.6f}",
-            "ci95_pct_range": f"{ci_lo * 100:.4f}%-{ci_hi * 100:.4f}%",
+            "carrier_rate": f"{rate:.6f}" if defined else "NA",
+            "carrier_rate_pct": f"{rate * 100:.4f}%" if defined else "NA",
+            "ci95_lower": f"{ci_lo:.6f}" if defined else "NA",
+            "ci95_upper": f"{ci_hi:.6f}" if defined else "NA",
+            "ci95_pct_range": (
+                f"{ci_lo * 100:.4f}%-{ci_hi * 100:.4f}%" if defined else "NA"
+            ),
             "ci_type": ci_type,
             "interval_start": str(min(s for s, _ in spans)) if spans else "NA",
             "interval_end": str(max(e for _, e in spans)) if spans else "NA",
@@ -1610,6 +1635,7 @@ def main() -> None:
     # Evaluate target-region metrics per valid sample
     candidate_rows: List[Dict[str, object]] = []
     high_noise_rows: List[Dict[str, object]] = []
+    n_high_mad = 0              # samples the noise gate removed from the candidate table
     report_rows: List[Dict[str, object]] = []
     segment_rows: List[Dict[str, object]] = []
     n_seg_samples = 0
@@ -1729,6 +1755,7 @@ def main() -> None:
         # own table instead, so the candidate list stays trustworthy.
         if noise_status == "HIGH_MAD":
             high_noise_rows.append(row_dict)
+            n_high_mad += 1
         elif ctype not in ("NORMAL", "NO_SIGNAL"):
             candidate_rows.append(row_dict)
 
@@ -1765,9 +1792,18 @@ def main() -> None:
 
     # The carrier rate of the calls themselves, so a summary table never has to recount
     # the per-sample candidate list. Always written, like the candidate table.
+    # k comes from the candidate table, which by construction holds no HIGH_MAD sample, so
+    # n has to leave them out as well: both sides of k/n must come from one population.
+    # With the gate off n_high_mad is 0, so the numbers are those of the gateless run.
     sum_out = Path(f"{args.out_prefix}.summary.tsv")
-    summary_rows = cnv_summary_rows(candidate_rows, n_valid)
+    n_evaluable = n_valid - n_high_mad
+    summary_rows = cnv_summary_rows(candidate_rows, n_evaluable, n_high_mad)
     write_report(sum_out, summary_rows, columns=CNV_SUMMARY_COLUMNS)
+    if n_evaluable == 0:
+        print("[WARN] Every QC-passing sample was flagged HIGH_MAD: the carrier rate has "
+              "no denominator and is reported as NA. The per-sample calls are still in "
+              f"{all_out}, the flagged rows in {args.out_prefix}.high_noise.tsv.",
+              file=sys.stderr)
     for row in summary_rows:
         print(f"[SUMMARY] {row['tier']}: {row['unique_carriers']}/{row['n_samples']} "
               f"({row['carrier_rate_pct']}, 95% CI: {row['ci95_pct_range']})",
@@ -1855,6 +1891,7 @@ def main() -> None:
         print(f"[WARN] {len(high_noise_rows)} sample(s) exceeded --max-flanking-mad "
               f"{noise_threshold:g} and were moved out of the candidate list"
               f"{f' ({n_noisy_calls} still carry a DEL/DUP call)' if n_noisy_calls else ''}; "
+              f"the carrier-rate denominator is the {n_evaluable} sample(s) left, "
               f"see {args.out_prefix}.high_noise.tsv", file=sys.stderr)
         
     if n_valid < total_input:
