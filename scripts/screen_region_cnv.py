@@ -1090,9 +1090,9 @@ def plot_cohort_overview(
                 )
                 
     if len(labelled) < n_cand:
-        rank_title = (f"copy ratio by rank: {n_cand} candidates\n")
+        rank_title = (f"\ncopy ratio by rank: {n_cand} candidates")
     else:
-        rank_title = "copy ratio by rank: the tails are the candidates"
+        rank_title = "\ncopy ratio by rank: the tails are the candidates"
 
     ax_rank.set_xlabel("samples (sorted)")
     ax_rank.set_ylabel("target mean copy ratio")
