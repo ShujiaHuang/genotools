@@ -73,7 +73,7 @@ except ImportError as exc:  # pragma: no cover - depends on the runtime image
 # Built-in default: PTEN (10q23.31) on GRCh38. Any other region is driven by --region.
 DEFAULT_REGION = "chr10:87863625-87971930"
 
-SUPER_POP_ORDER = ("EAS", "EUR", "AFR", "SAS", "AMR")
+SUPER_POP_ORDER = ("EAS", "SAS", "EUR", "AMR", "AFR")
 CORE_DOSAGE = 0.80
 PARTIAL_DOSAGE = 0.20
 RECOVERY_BINS = ((1, 1, "1"), (2, 5, "2-5"), (6, 15, "6-15"),
