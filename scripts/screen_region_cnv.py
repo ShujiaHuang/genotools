@@ -1079,11 +1079,11 @@ def plot_cohort_overview(
     # Both scatter panels use disjoint groups; HIGH_MAD takes precedence over CR-only and calls.
     for ax, xs in ((ax_rank, ranks), (ax_qc, flank_mad)):
         ax.scatter(xs[normal_mask], target_cr[normal_mask], s=4, c="#999999",
-                   linewidths=0, label="NORMAL (within CR gates)", zorder=2)
+                   linewidths=0, label="NORMAL (within copy ratio thresholds)", zorder=2)
         if cr_only_mask.any():
             ax.scatter(xs[cr_only_mask], target_cr[cr_only_mask], s=10,
                        facecolors="none", edgecolors=cr_only_colour, linewidths=0.6,
-                       label="CR-only (Z criterion not met)", zorder=3)
+                       label="Copy ratio threshold met\nZ-score criterion not met", zorder=3)
         for call, colour in call_colours.items():
             mask = candidate_mask & (call_array == call)
             ax.scatter(xs[mask], target_cr[mask], s=16, c=colour, linewidths=0,
@@ -1165,7 +1165,7 @@ def plot_cohort_overview(
 
     ax_qc.set_xlabel("flanking MAD of the copy ratio")
     ax_qc.set_ylabel("target mean copy ratio")
-    ax_qc.set_title("copy ratio vs noise; dashed lines are CR gates only", fontsize=7, loc="left")
+    ax_qc.set_title("copy ratio vs noise; dashed lines: copy ratio thresholds", fontsize=7, loc="left")
 
     ax_qc.legend(loc="upper left", fontsize=6, frameon=False)
     if cr_range:
