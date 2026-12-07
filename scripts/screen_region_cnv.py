@@ -435,14 +435,8 @@ def index_library_depth(bam: pysam.AlignmentFile) -> Optional[int]:
     """
     try:
         stats = bam.get_index_statistics()
-        """
-        stats 的返回值格式：
-        chr1   248956422   1599044   0
-          │        │          │      └─ unmapped(落在该 contig 上的未比对 reads, 通常恒为 0)
-          │        │          └──────── mapped: chr1 上 1,599,044 条比对 reads
-          │        └─────────────────── chr1 长度 248,956,422 → GRCh38
-          └──────────────────────────── contig 名
-        """
+        # Each index record has contig, mapped, unmapped and total attributes.
+        # Unlike samtools idxstats output, these records do not include contig lengths.
     except (ValueError, NotImplementedError):
         return None
 
@@ -965,6 +959,10 @@ def plot_cohort_overview(
     --max-flanking-mad) keeps those outliers from setting the axis scale: the ranges and
     the scatter marks follow the clean samples, and an off-scale outlier is drawn as an
     open triangle on the axis edge instead of squeezing everything else flat.
+
+    Non-HIGH_MAD samples with a NORMAL call at or beyond either CR gate are drawn as
+    muted-purple open circles. This display-only subgroup has not met the Z criterion;
+    the original calls and carrier-rate statistics are unchanged.
     """
     n = len(sids)
     target_cr = np.asarray(target_cr, dtype=np.float64)
@@ -973,10 +971,15 @@ def plot_cohort_overview(
         clean_mask = np.ones(n, dtype=bool)
     else:
         clean_mask = np.array([s != "HIGH_MAD" for s in noise_status], dtype=bool)
-        if not clean_mask.any():  # nothing left to scale to: fall back to every sample
-            clean_mask = np.ones(n, dtype=bool)
-            
+
     noisy_mask = ~clean_mask
+    # If every sample is flagged, scale to the full cohort without reclassifying HIGH_MAD.
+    scale_mask = clean_mask if clean_mask.any() else np.ones(n, dtype=bool)
+    call_array = np.asarray(calls)
+    cr_only_mask = (
+        clean_mask & (call_array == "NORMAL") & np.isfinite(target_cr)
+        & ((target_cr <= DEL_COPY_RATIO_MAX) | (target_cr >= DUP_COPY_RATIO_MIN))
+    )
     # NaN target copy ratios (NO_SIGNAL) sort to the top instead of breaking the order.
     order = np.argsort(np.where(np.isfinite(target_cr), target_cr, np.inf), kind="stable")
     cr_sorted = target_cr[order]
@@ -984,8 +987,10 @@ def plot_cohort_overview(
     sid_sorted = [sids[i] for i in order]
 
     call_colours = {"DEL": "#d62728", "DUP": "#1f77b4"}
-    colours = [call_colours.get(c, "#999999") for c in calls]
-    n_cand = sum(1 for c in calls if c in call_colours)
+    candidate_mask = clean_mask & np.isin(call_array, list(call_colours))
+    normal_mask = clean_mask & ~cr_only_mask & ~candidate_mask
+    n_cand = int(candidate_mask.sum())
+    cr_only_colour = "#81718d"
 
     centres_mb = (bin_starts + bin_ends) / 2e6
     n_cols = len(centres_mb)
@@ -1051,7 +1056,8 @@ def plot_cohort_overview(
     # the most extreme DEL/DUP and let the candidates table carry the full id list. The
     # labels never carry the sample id: this figure goes into the paper, where the clinical
     # ids stay hidden (the anonymized supplementary table is where they are looked up).
-    ranked_calls = [(pos, call) for pos, call in enumerate(call_sorted) if call in call_colours]
+    ranked_calls = [(pos, call) for pos, call in enumerate(call_sorted)
+                    if candidate_mask[order[pos]]]
     min_gap = max(3.0, 0.02 * n)
     extremes = set()
     for call in ("DEL", "DUP"):  # the most extreme candidate of each direction
@@ -1067,15 +1073,33 @@ def plot_cohort_overview(
             last_pos = pos
 
     # 2) ranked target copy ratio: how far the outlier tail reaches beyond the cohort bulk
-    ax_rank.plot(np.arange(1, n + 1), cr_sorted, marker="o", ms=2, lw=0.6, color="#444444")
+    ranks = np.empty(n, dtype=int)
+    ranks[order] = np.arange(1, n + 1)
+    ax_rank.plot(np.arange(1, n + 1), cr_sorted, lw=0.6, color="#444444", zorder=1)
+    # Both scatter panels use disjoint groups; HIGH_MAD takes precedence over CR-only and calls.
+    for ax, xs in ((ax_rank, ranks), (ax_qc, flank_mad)):
+        ax.scatter(xs[normal_mask], target_cr[normal_mask], s=4, c="#999999",
+                   linewidths=0, label="NORMAL (within CR gates)", zorder=2)
+        if cr_only_mask.any():
+            ax.scatter(xs[cr_only_mask], target_cr[cr_only_mask], s=10,
+                       facecolors="none", edgecolors=cr_only_colour, linewidths=0.6,
+                       label="CR-only (Z criterion not met)", zorder=3)
+        for call, colour in call_colours.items():
+            mask = candidate_mask & (call_array == call)
+            ax.scatter(xs[mask], target_cr[mask], s=16, c=colour, linewidths=0,
+                       label=call, zorder=4)
+        if noisy_mask.any():
+            ax.scatter(xs[noisy_mask], target_cr[noisy_mask], s=14, marker="^",
+                       facecolors="none", edgecolors="#b8860b", linewidths=0.9,
+                       label="HIGH_MAD (noise)", zorder=3)
+
     ax_rank.axhline(1.0, color="black", lw=0.8)
     for gate in (DEL_COPY_RATIO_MAX, DUP_COPY_RATIO_MIN):
         ax_rank.axhline(gate, color="#d62728", lw=0.7, ls="--")
         
     stack = {"DEL": 0, "DUP": 0}  # stagger labels when two dots sit at nearly the same height
     for rank, (call, value) in enumerate(zip(call_sorted, cr_sorted), start=1):
-        if call in call_colours:
-            ax_rank.plot(rank, value, marker="o", ms=4, color=call_colours[call])
+        if candidate_mask[order[rank - 1]]:
             if rank - 1 in labelled and np.isfinite(value):
                 # keep the label inside the axes at both ends of the rank axis
                 ha = "left" if rank <= 2 else "right" if rank >= n - 1 else "center"
@@ -1089,33 +1113,23 @@ def plot_cohort_overview(
                     annotation_clip=True
                 )
                 
-    if len(labelled) < n_cand:
-        rank_title = (f"\ncopy ratio by rank: {n_cand} candidates")
-    else:
-        rank_title = "\ncopy ratio by rank: the tails are the candidates"
+    rank_title = f"\ncopy ratio by rank: {n_cand} CNV candidates"
 
     ax_rank.set_xlabel("samples (sorted)")
     ax_rank.set_ylabel("target mean copy ratio")
     # Scale to the clean samples: a contaminated library can sit at copy ratio 0.2 or 2.4,
     # which would flatten every real call into a line. An off-scale point stays visible as
     # an open triangle on the axis edge; its id and metrics are in the high_noise table.
-    cr_range = value_range(target_cr, clean_mask, pad_frac=0.1, pad_min=0.05)
+    cr_range = value_range(target_cr, scale_mask, pad_frac=0.1, pad_min=0.05)
     if cr_range:
         ax_rank.set_ylim(*cr_range)
-        n_off = mark_offscale(ax_rank, np.arange(1, n + 1), target_cr, None, cr_range)
+        n_off = mark_offscale(ax_rank, ranks, target_cr, None, cr_range)
         if n_off:
             rank_title += f"; {n_off} off-scale sample(s)"
             
     ax_rank.set_title(rank_title, fontsize=7, loc="left")
 
-    # 3) quality context: an outlier copy ratio inside a noisy sample is not a CNV
-    # s=4 keeps an 1e5-sample cloud readable; the former s=12 merged into one slab.
-    ax_qc.scatter(flank_mad[clean_mask], target_cr[clean_mask], s=4,
-                  c=np.array(colours, dtype=object)[clean_mask], linewidths=0)
-    if noisy_mask.any():
-        ax_qc.scatter(flank_mad[noisy_mask], target_cr[noisy_mask], s=14, marker="^",
-                      facecolors="none", edgecolors="#b8860b", linewidths=0.9)
-
+    # 3) Copy ratio versus flanking noise: dashed CR gates do not imply the Z criterion is met.
     ax_qc.axhline(1.0, color="black", lw=0.8)
     for gate in (DEL_COPY_RATIO_MAX, DUP_COPY_RATIO_MIN):
         ax_qc.axhline(gate, color="#d62728", lw=0.7, ls="--")
@@ -1134,15 +1148,15 @@ def plot_cohort_overview(
         
     if noisy_mask.any():  # same rule as the y axis: only the noise gate re-scales x
         if log_axis:
-            clean_mad = flank_mad[clean_mask & np.isfinite(flank_mad) & (flank_mad > 0)]
+            clean_mad = flank_mad[scale_mask & np.isfinite(flank_mad) & (flank_mad > 0)]
             if clean_mad.size:
                 ax_qc.set_xlim(float(clean_mad.min()) / 1.6, float(clean_mad.max()) * 1.6)
         else:
             # a positive quantity: never let the margin push the left edge below zero
-            clean_mad = flank_mad[clean_mask]
+            clean_mad = flank_mad[scale_mask]
             clean_mad = clean_mad[np.isfinite(clean_mad)]
             mad_range = value_range(
-                flank_mad, clean_mask, pad_frac=0.15,
+                flank_mad, scale_mask, pad_frac=0.15,
                 pad_min=0.15 * float(np.median(clean_mad)) if clean_mad.size else 0.05,
                 lo_bound=0.0,
             )
@@ -1151,13 +1165,7 @@ def plot_cohort_overview(
 
     ax_qc.set_xlabel("flanking MAD of the copy ratio")
     ax_qc.set_ylabel("target mean copy ratio")
-    ax_qc.set_title("significance vs noise: high and far right = noisy, not a CNV", fontsize=7, loc="left")
-    for label, colour in (("NORMAL", "#999999"), ("DEL", "#d62728"), ("DUP", "#1f77b4")):
-        ax_qc.scatter([], [], s=8, c=colour, label=label)
-
-    if noisy_mask.any():
-        ax_qc.scatter([], [], s=12, marker="^", facecolors="none", edgecolors="#b8860b",
-                      label="HIGH_MAD (noise)")
+    ax_qc.set_title("copy ratio vs noise; dashed lines are CR gates only", fontsize=7, loc="left")
 
     ax_qc.legend(loc="upper left", fontsize=6, frameon=False)
     if cr_range:
