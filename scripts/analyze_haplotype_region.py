@@ -999,7 +999,7 @@ def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.nda
     n_tags = len(tag_infos)
     with open(path, "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        header = ["chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
+        header = ["#chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
                   "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
         header.extend(f"af_{pop}" for pop in pop_columns)
         header.append("mean_r2_to_other_tags")

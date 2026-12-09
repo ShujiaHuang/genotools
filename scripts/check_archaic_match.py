@@ -57,7 +57,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--tag-tsv",
         required=True,
-        help=("Input TSV with chrom, pos (1-based), ref, alt (optional: rsid); "
+        help=("Input TSV with chrom (or #chrom), pos (1-based), ref, alt (optional: rsid); "
               "one distinct A/C/G/T sequence allele per ref/alt field."),
     )
     parser.add_argument(
@@ -186,6 +186,8 @@ def load_tag_snps(tag_tsv_path: str) -> Tuple[List[Dict[str, str]], bool]:
             sys.exit(f"[ERROR] Empty or headerless TSV file: {tag_tsv_path}")
             
         normalized_names = [name.strip().lower() for name in reader.fieldnames]
+        normalized_names = ["chrom" if name == "#chrom" else name for name in normalized_names]
+
         if len(normalized_names) != len(set(normalized_names)):
             sys.exit(f"[ERROR] Duplicate TSV column names in {tag_tsv_path}")
         
