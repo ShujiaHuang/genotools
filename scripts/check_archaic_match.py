@@ -82,6 +82,7 @@ def parse_archaic_specs(specs: List[str]) -> List[Tuple[str, str]]:
     for item in specs:
         if "=" not in item:
             sys.exit(f"[ERROR] Invalid --archaic entry '{item}': expected format Name=Path")
+            
         name, path = item.split("=", 1)
         name = name.strip()
         path = path.strip()
@@ -89,8 +90,10 @@ def parse_archaic_specs(specs: List[str]) -> List[Tuple[str, str]]:
             sys.exit(f"[ERROR] Invalid --archaic entry '{item}': empty name or path")
         if name in seen_names:
             sys.exit(f"[ERROR] Duplicate archaic dataset name '{name}'")
+            
         seen_names.add(name)
         parsed.append((name, path))
+        
     return parsed
 
 
@@ -103,12 +106,15 @@ def resolve_contig(vcf: pysam.VariantFile, chrom: str) -> Optional[str]:
     contigs = list(vcf.header.contigs)
     if chrom in contigs:
         return chrom
+    
     bare = normalize_chrom(chrom)
     if bare in contigs:
         return bare
+    
     with_chr = f"chr{bare}"
     if with_chr in contigs:
         return with_chr
+    
     return None
 
 
@@ -251,7 +257,7 @@ def main() -> None:
             
         except Exception as exc:
             for _, opened in vcfs:
-                opened.close()                
+                opened.close()          
             sys.exit(f"[ERROR] Failed to open '{name}' ({path}): {exc}")
 
     stats: Dict[str, Dict[str, int]] = {
@@ -291,7 +297,7 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(out_rows)
 
-    print("Archaic\tTotal_SNPs\tCovered_SNPs\tALT_Shared_SNPs\tMatch_Pct")
+    print("Archaic\tTotal_Variants\tCovered_Variants\tALT_Shared\tMatch_Pct")
     for name, _ in archaic_specs:
         st = stats[name]
         total = st["total"]
