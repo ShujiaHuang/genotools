@@ -95,7 +95,9 @@ python analyze_haplotype_region.py \
 
 Outputs (all prefixed by -o/--out-prefix):
   .haplotype_tag_variants.tsv tag-variant coordinates, reference/NIPT/1KGP AF and mean r2
-  .fst_summary.tsv            FST for the tag set and the region-wide union
+  .fst_summary.tsv            FST for the tag set and the region-wide union; with
+                              --all-blocks it gains a leading block_id and one tag-set
+                              row per block (region_all rows stay block_id-less)
   .Figure1_LD_FST.pdf         gene, LD heatmap, cross-cohort frequencies
   .Figure2_Concordance.pdf    AF concordance and imputation recovery curves
   .Figure3_FST_Comparison.pdf cross-population FST and variant support
@@ -1071,7 +1073,7 @@ def _format_float(value: float, digits: int) -> str:
 
 
 def _tag_table_header(pop_columns: Sequence[str]) -> List[str]:
-    header = ["#chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
+    header = ["chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
               "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
     header.extend(f"af_{pop}" for pop in pop_columns)
     header.append("mean_r2_to_other_tags")
@@ -1152,16 +1154,43 @@ def write_block_summary(path: Path, rows: Sequence[Sequence[object]]) -> None:
         writer.writerows(rows)
 
 
-def write_fst_table(path: Path, rows: Sequence[Dict[str, object]]) -> None:
-    fieldnames = ["comparison", "variant_set", "n_variants_total", "n_variants_used",
-                  "fst", "fst_se", "fst_ci_low", "fst_ci_high",
-                  "n_ref_samples", "n_kgp_samples"]
+def _fst_row(block_id: str, variant_set: str, result: FstResult, pop: str,
+             n_ref: int, n_kgp: int) -> Dict[str, object]:
+    """One fst_summary.tsv record; block_id stays empty for region-wide rows."""
+    return {
+        "block_id": block_id,
+        "comparison": f"REF_vs_{pop}",
+        "variant_set": variant_set,
+        "n_variants_total": result.n_total,
+        "n_variants_used": result.n_used,
+        "fst": result.fst,
+        "fst_se": result.se,
+        "fst_ci_low": result.ci_low,
+        "fst_ci_high": result.ci_high,
+        "n_ref_samples": n_ref,
+        "n_kgp_samples": n_kgp,
+    }
+
+
+def write_fst_table(path: Path, rows: Sequence[Dict[str, object]],
+                    include_block_id: bool = False) -> None:
+    """Write the FST summary, optionally with a leading block_id column.
+
+    The default single-block schema stays byte-identical. With --all-blocks the
+    table carries one haplotype_tag_variants row per block and population so a
+    downstream plot can pick its block; region_all rows are region-wide and are
+    written with an empty block_id rather than being duplicated per block.
+    """
+    fieldnames = (["block_id"] if include_block_id else []) + [
+        "comparison", "variant_set", "n_variants_total", "n_variants_used",
+        "fst", "fst_se", "fst_ci_low", "fst_ci_high",
+        "n_ref_samples", "n_kgp_samples"]
     with open(path, "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t",
                                 lineterminator="\n")
         writer.writeheader()
         for row in rows:
-            output = dict(row)
+            output = {name: row[name] for name in fieldnames}
             for name in ("fst", "fst_se", "fst_ci_low", "fst_ci_high"):
                 output[name] = _format_float(float(row[name]), 6)
             writer.writerow(output)
@@ -1865,6 +1894,20 @@ def main() -> None:
     else:
         warn("No --vep-vcf was supplied; the vep_consequence column of the tag table is NA.")
 
+    # --all-blocks exports every r2 component that is large enough to be scored on
+    # its own; the default single-block path is left untouched.
+    blocks = select_blocks(components, candidate_infos, args.min_block_size) \
+        if args.all_blocks else []
+    if args.all_blocks and not blocks:
+        warn(f"--all-blocks: no r2 component reaches --min-block-size "
+             f"{args.min_block_size}; both all-block tables are written header-only.")
+    # The captured set is normally Block_01, but equal-size components are ordered
+    # by first position while the captured one is chosen by span, so match by keys
+    # instead of assuming the ID.
+    captured_block_id = next(
+        (block_id for block_id, indices in blocks
+         if {candidate_infos[index].key for index in indices} == set(tag_keys)), "")
+
     ref_counts = {key: (info.ac, info.an) for key, info in ref_cohort.variants.items()}
     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]] = {}
     kgp_samples: Dict[str, int] = {}
@@ -1884,35 +1927,47 @@ def main() -> None:
         warn_uncalled_union_sites(uncalled_kgp_sites, union_keys_list)
         log_missing_fill("F_ST region_all", union_keys_list, ref_counts, kgp_counts, pops)
         log_missing_fill("F_ST haplotype_tag_variants", tag_keys, ref_counts, kgp_counts, pops)
+        block_fst_values: Dict[str, List[Tuple[str, float]]] = {}
         for pop in pops:
             tag_result = hudson_fst(tag_keys, ref_counts, kgp_counts[pop],
                                     ref_cohort.n_samples, kgp_samples[pop])
             region_result = hudson_fst(union_keys_list, ref_counts, kgp_counts[pop],
                                        ref_cohort.n_samples, kgp_samples[pop])
-            
+
             fst_tag[pop] = tag_result.fst
-            for variant_set, result in (("haplotype_tag_variants", tag_result), ("region_all", region_result)):
-                fst_rows.append({
-                    "comparison": f"REF_vs_{pop}",
-                    "variant_set": variant_set,
-                    "n_variants_total": result.n_total,
-                    "n_variants_used": result.n_used,
-                    "fst": result.fst,
-                    "fst_se": result.se,
-                    "fst_ci_low": result.ci_low,
-                    "fst_ci_high": result.ci_high,
-                    "n_ref_samples": ref_cohort.n_samples,
-                    "n_kgp_samples": kgp_samples[pop],
-                })
+            # --all-blocks: one tag-set row per exported block so a downstream plot
+            # can select a block. The captured set is one of the blocks; reuse its
+            # result instead of scoring the same sites a second time.
+            for block_id, indices in blocks:
+                result = tag_result if block_id == captured_block_id else hudson_fst(
+                    [candidate_infos[index].key for index in indices], ref_counts,
+                    kgp_counts[pop], ref_cohort.n_samples, kgp_samples[pop])
+                fst_rows.append(_fst_row(block_id, "haplotype_tag_variants", result,
+                                         pop, ref_cohort.n_samples, kgp_samples[pop]))
+                block_fst_values.setdefault(block_id, []).append((pop, result.fst))
+            if not captured_block_id:
+                fst_rows.append(_fst_row("", "haplotype_tag_variants", tag_result, pop,
+                                         ref_cohort.n_samples, kgp_samples[pop]))
+            fst_rows.append(_fst_row("", "region_all", region_result, pop,
+                                     ref_cohort.n_samples, kgp_samples[pop]))
             log(f"Hudson FST REF vs {pop}: tag set {tag_result.fst:.4f} "
                 f"[{tag_result.ci_low:.4f}, {tag_result.ci_high:.4f}] "
                 f"({tag_result.n_used:,}/{tag_result.n_total:,} variants), region "
                 f"{region_result.fst:.4f} "
                 f"[{region_result.ci_low:.4f}, {region_result.ci_high:.4f}] "
                 f"({region_result.n_used:,}/{region_result.n_total:,} variants).")
-            
-        plot_fst_comparison(fst_figure, pops, fst_rows, kgp_samples, ref_cohort.n_samples,
-                            show_ci=not args.no_fst_ci)
+        for block_id, values in block_fst_values.items():
+            n_sites = next(row["n_variants_total"] for row in fst_rows
+                           if row["block_id"] == block_id)
+            log(f"F_ST {block_id} ({n_sites:,} site(s)): "
+                + ", ".join(f"{pop} {fst:.4f}" for pop, fst in values))
+
+        # Figure 3 keeps showing the captured block (the set Figure 1 scores); the
+        # other blocks' rows are only exported in fst_summary.tsv.
+        figure3_rows = [row for row in fst_rows
+                        if not row["block_id"] or row["block_id"] == captured_block_id]
+        plot_fst_comparison(fst_figure, pops, figure3_rows, kgp_samples,
+                            ref_cohort.n_samples, show_ci=not args.no_fst_ci)
     else:
         warn("No 1KGP input was supplied; FST columns will be NA and Figure 1C only shows "
              "the reference and NIPT cohorts.")
@@ -1923,15 +1978,8 @@ def main() -> None:
     pop_columns = list(SUPER_POP_ORDER)
     pop_columns.extend(pop for pop in pops if pop not in pop_columns)
 
-    # --all-blocks exports every r2 component that is large enough to be scored on
-    # its own; the default single-block path above is left untouched.
     block_tag_tables: List[Tuple[str, Sequence[VariantInfo], np.ndarray]] = []
     block_summary_rows: List[List[object]] = []
-    blocks = select_blocks(components, candidate_infos, args.min_block_size) \
-        if args.all_blocks else []
-    if args.all_blocks and not blocks:
-        warn(f"--all-blocks: no r2 component reaches --min-block-size "
-             f"{args.min_block_size}; both all-block tables are written header-only.")
     if blocks:
         # One extra NIPT pass over the union of block tags instead of one pass per
         # block; load_nipt_panel returns rows in the order of the keys it is given.
@@ -1995,7 +2043,7 @@ def main() -> None:
 
     write_tag_table(tag_table, tag_infos, tag_r2, nipt_cohort.variants, kgp_counts, pop_columns,
                     vep_consequences)
-    write_fst_table(fst_table, fst_rows)
+    write_fst_table(fst_table, fst_rows, include_block_id=args.all_blocks)
 
     if args.all_blocks:
         block_summary_table = Path(f"{out_prefix}.all_haplotype_blocks.tsv")

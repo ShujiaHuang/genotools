@@ -1,0 +1,1154 @@
+#!/usr/bin/env python3
+"""Redraw one haplotype block from analyze_haplotype_region.py output.
+
+The analysis run writes *.haplotype_tag_variants.tsv (or the merged
+*.all_haplotype_tag_variants.tsv carrying a leading block_id). This script takes
+that table and draws the same publication figures without recomputing any cohort
+statistic:
+
+  Figure 1   a  gene model (optional --gene-model) with tag-variant positions
+             b  lower-triangle pairwise LD r2 of the block (needs --ref-vcf)
+             c  mean tag-variant AF per cohort and 1KGP super-population, with
+                the tag-set FST from --fst-tsv as the third tick label line
+  Figure 3   dumbbell of tag-set vs region-wide Hudson FST with the 95%
+             leave-one-variant-out jackknife CI (only with --fst-tsv)
+
+A --fst-tsv written with --all-blocks carries a block_id column and one tag-set
+row per block; panel c and Figure 3 use the plotted block's rows only, while the
+region_all rows stay region-wide and are shared by every block.
+
+Only panel b needs the reference panel, and it is read with a single indexed
+vcf.fetch() over the block span, so the cost does not grow with the rest of the
+VCF. Without --ref-vcf the LD panel is left blank and said so, rather than
+silently falling back to a whole-file scan.
+
+The visual language is copied from analyze_haplotype_region.py: Paul Tol's
+colour-blind-safe blue/red/green palette, 8-pt bold lowercase panel letters
+anchored to the left edge of each y-axis label, open frames (no top/right
+spines), 183-mm double-column canvas trimmed with bbox_inches="tight", and
+pdf.fonttype = 42 so every label stays editable.
+
+Outputs (prefixed by -o/--out-prefix):
+  .Figure1_LD_FST.pdf          gene model, LD heatmap, cross-cohort frequencies
+  .Figure3_FST_Comparison.pdf  cross-population FST (only with --fst-tsv)
+
+Example
+-------
+python3 plot_haplotype_region.py \
+    --tag-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.all_haplotype_tag_variants.tsv \
+    --block-id Block_02 \
+    --ref-vcf bigcsII.Combine.chr1-22X.all_parents.HighQual.vcf.gz \
+    --gene-model pten_locus_exons.bed \
+    --cmap YlOrRd \
+    --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
+    -o plots/Block_02_custom
+"""
+
+import argparse
+import csv
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+try:
+    import pysam
+except ImportError as exc:  # pragma: no cover - depends on the runtime image
+    sys.exit(f"[ERROR] pysam is required to read --ref-vcf: {exc}")
+
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Rectangle
+    from matplotlib.ticker import FuncFormatter
+except ImportError as exc:  # pragma: no cover - depends on the runtime image
+    sys.exit(f"[ERROR] matplotlib is required to draw the figures: {exc}")
+
+SUPER_POP_ORDER = ("EAS", "SAS", "EUR", "AMR", "AFR")
+
+# Cohort names shown on the axes. The tag table has no cohort metadata, so these
+# are the study conventions of the analysis run that produced it; change them
+# here when re-plotting a different project.
+REF_LABEL = "BIGCS"
+NIPT_LABEL = "NIPT"
+
+VariantKey = Tuple[str, int, str, str]  # (chrom lower-cased, pos, ref, alt)
+GeneExon = Tuple[int, int, str]         # (1-based inclusive start, end, label)
+
+# Colour-blind-safe palette shared with analyze_haplotype_region.py. The hues
+# follow Paul Tol's qualitative schemes (blue / red / green plus a neutral grey)
+# and stay distinguishable under protanopia and deuteranopia; one meaning per
+# hue is kept across panels:
+#   red    captured tag-variant set, comparator cohort, thresholds
+#   blue   region-wide union, reference cohort
+#   grey   de-emphasised or uninformative data (1KGP rows)
+COLOUR_PRIMARY = "#4477AA"
+COLOUR_ACCENT = "#CC6677"
+COLOUR_PASS = "#228833"
+COLOUR_GREY = "#BBBBBB"
+COLOUR_MUTED = "#7F7F7F"
+COLOUR_TEXT = "#4D4D4D"
+COLOUR_GRID = "#E5E5E5"
+COLOUR_LINK = "#B0B0B0"
+
+MISSING_TOKENS = ("", "NA", "NAN", ".", "N/A")
+
+
+@dataclass
+class TagVariant:
+    """One row of the tag table, with the columns the figures actually use."""
+
+    key: VariantKey
+    chrom: str
+    pos: int
+    ref: str
+    alt: str
+    ref_af: Optional[float]
+    nipt_af: Optional[float]
+    pop_af: Dict[str, Optional[float]]
+
+
+@dataclass
+class TagTable:
+    """A parsed tag TSV: normalised header, index and raw rows with line numbers."""
+
+    path: Path
+    header: List[str]
+    names: List[str]
+    index: Dict[str, int]
+    rows: List[Tuple[int, List[str]]]
+
+
+def log(message: str) -> None:
+    print(f"[INFO] {message}", file=sys.stderr, flush=True)
+
+
+def warn(message: str) -> None:
+    print(f"[WARN] {message}", file=sys.stderr, flush=True)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=("Draw Figure 1 (gene model, LD heatmap, cross-cohort allele "
+                     "frequencies) and Figure 3 (FST comparison) from the tag table "
+                     "written by analyze_haplotype_region.py."),
+        epilog=("Figure 1 panel b is blank unless --ref-vcf is given; Figure 3 is "
+                "written only when --fst-tsv carries region_all rows."),
+    )
+    parser.add_argument("--tag-tsv", required=True, type=Path,
+                        help="Tag table from analyze_haplotype_region.py; the merged "
+                             "--all-blocks table keeps its block_id column.")
+    parser.add_argument("--block-id", default=None,
+                        help="Block to draw (e.g. Block_02) when --tag-tsv has a "
+                             "block_id column; the first block is used when omitted.")
+    parser.add_argument("--ref-vcf", type=Path, default=None,
+                        help="Phased reference panel used to recompute the block's "
+                             "pairwise LD r2 (fetched over the block span only).")
+    parser.add_argument("--fst-tsv", type=Path, default=None,
+                        help=".fst_summary.tsv; supplies the tag-set FST in Figure 1c "
+                             "and enables Figure 3. With --all-blocks its leading "
+                             "block_id selects the plotted block's tag rows.")
+    parser.add_argument("--gene-model", type=Path, default=None,
+                        help="Exon BED (0-based half-open) drawn in Figure 1a.")
+    parser.add_argument("--cmap", default="YlOrRd",
+                        help="matplotlib colormap name for the LD heatmap "
+                             "(default: YlOrRd).")
+    parser.add_argument("--no-fst-ci", action="store_true",
+                        help="Do not show the 95%% jackknife confidence intervals in "
+                             "Figure 3; the intervals stay in --fst-tsv.")
+    parser.add_argument("-o", "--out-prefix", required=True, type=Path,
+                        help="Output prefix; the PDFs get a fixed suffix.")
+    return parser.parse_args()
+
+
+def _normalise_column(name: str) -> str:
+    return "chrom" if name.strip().lower() == "#chrom" else name.strip().lower()
+
+
+def read_tag_table(path: Path) -> TagTable:
+    """Parse the tag TSV, keeping both the original and the normalised header."""
+    if not path.exists():
+        sys.exit(f"[ERROR] --tag-tsv does not exist: {path}")
+    with open(path, newline="") as handle:
+        reader = csv.reader(handle, delimiter="\t")
+        try:
+            header = next(reader)
+        except StopIteration:
+            sys.exit(f"[ERROR] {path} is empty")
+        names = [_normalise_column(name) for name in header]
+        if len(names) != len(set(names)):
+            sys.exit(f"[ERROR] Duplicate column names in {path}: {' '.join(names)}")
+        index = {name: position for position, name in enumerate(names)}
+        missing = [name for name in ("chrom", "pos", "ref", "alt") if name not in index]
+        if missing:
+            sys.exit(f"[ERROR] {path} is missing required column(s): {', '.join(missing)}")
+        rows: List[Tuple[int, List[str]]] = []
+        for line_number, row in enumerate(reader, start=2):
+            if not any(cell.strip() for cell in row):
+                continue
+            if len(row) != len(header):
+                sys.exit(f"[ERROR] {path}:{line_number}: expected {len(header)} "
+                         f"columns, found {len(row)}")
+            rows.append((line_number, row))
+    if not rows:
+        sys.exit(f"[ERROR] {path} has no data rows")
+    return TagTable(path=path, header=header, names=names, index=index, rows=rows)
+
+
+def block_values(table: TagTable) -> List[str]:
+    """Every block_id value in first-appearance order (empty without the column)."""
+    if "block_id" not in table.index:
+        return []
+    position = table.index["block_id"]
+    seen: List[str] = []
+    for _, row in table.rows:
+        value = row[position].strip()
+        if value and value not in seen:
+            seen.append(value)
+    return seen
+
+
+def select_block(table: TagTable, block_id: Optional[str]) -> Tuple[Optional[str], List[Tuple[int, List[str]]]]:
+    """Rows of the requested block, or of the first block when none is named."""
+    if "block_id" not in table.index:
+        if block_id is not None:
+            sys.exit(f"[ERROR] --block-id '{block_id}' requires a block_id column in "
+                     f"{table.path} (was it written without --all-blocks?)")
+        return None, table.rows
+
+    position = table.index["block_id"]
+    available = block_values(table)
+    if block_id is None:
+        if not available:
+            sys.exit(f"[ERROR] {table.path} has a block_id column but every value is "
+                     f"empty; cannot pick a block")
+        first = available[0]
+        warn(f"No --block-id given; drawing the first block '{first}'. Available: "
+             f"{', '.join(available)}.")
+        return first, [(line, row) for line, row in table.rows
+                       if row[position].strip() == first]
+    if block_id not in available:
+        sys.exit(f"[ERROR] Block '{block_id}' is not present in {table.path} "
+                 f"(available: {', '.join(available)}).")
+    return block_id, [(line, row) for line, row in table.rows
+                      if row[position].strip() == block_id]
+
+
+def _to_float(text: Optional[str], where: str) -> Optional[float]:
+    if text is None:
+        return None
+    value = text.strip()
+    if value.upper() in MISSING_TOKENS:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        sys.exit(f"[ERROR] {where}: '{value}' is not a number")
+
+
+def _to_int(text: Optional[str], where: str) -> Optional[int]:
+    number = _to_float(text, where)
+    if number is None:
+        return None
+    if abs(number - round(number)) > 1e-9:
+        sys.exit(f"[ERROR] {where}: expected an integer, found '{text.strip()}'")
+    return int(round(number))
+
+
+def build_tag_variants(table: TagTable,
+                       rows: Sequence[Tuple[int, List[str]]]) -> Tuple[List[TagVariant], str, int, int]:
+    """Convert one block into TagVariant objects sorted by position."""
+    pop_columns = [table.header[position][3:] for position, name in enumerate(table.names)
+                   if name.startswith("af_") and len(table.header[position]) > 3]
+    tags: List[TagVariant] = []
+    seen: Dict[VariantKey, int] = {}
+    chrom: Optional[str] = None
+    for line_number, row in rows:
+        values = dict(zip(table.names, row))
+        where = f"{table.path}:{line_number}"
+        pos = _to_int(values["pos"], f"{where} column pos")
+        if pos is None or pos < 1:
+            sys.exit(f"[ERROR] {where}: pos must be a positive integer")
+        row_chrom = values["chrom"].strip()
+        if not row_chrom:
+            sys.exit(f"[ERROR] {where}: chrom is empty")
+        ref = values["ref"].strip().upper()
+        alt = values["alt"].strip().upper()
+        if not ref or not alt:
+            sys.exit(f"[ERROR] {where}: ref/alt must not be empty")
+        if chrom is None:
+            chrom = row_chrom
+        elif row_chrom.lower() != chrom.lower():
+            sys.exit(f"[ERROR] {where}: block mixes contigs '{chrom}' and '{row_chrom}'")
+        key = (row_chrom.lower(), pos, ref, alt)
+        if key in seen:
+            sys.exit(f"[ERROR] {where}: duplicate variant {row_chrom}:{pos}:{ref}:{alt} "
+                     f"(first seen on line {seen[key]})")
+        seen[key] = line_number
+        tags.append(TagVariant(
+            key=key,
+            chrom=row_chrom,
+            pos=pos,
+            ref=ref,
+            alt=alt,
+            ref_af=_to_float(values.get("ref_af"), f"{where} column ref_af"),
+            nipt_af=_to_float(values.get("nipt_af"), f"{where} column nipt_af"),
+            pop_af={pop: _to_float(values.get(f"af_{pop.lower()}"),
+                                   f"{where} column af_{pop}") for pop in pop_columns},
+        ))
+    if chrom is None:
+        sys.exit(f"[ERROR] Block has no tag variants in {table.path}")
+    tags.sort(key=lambda tag: (tag.pos, tag.ref, tag.alt))
+    return tags, chrom, tags[0].pos, tags[-1].pos
+
+
+def open_variant_file(path: Path) -> pysam.VariantFile:
+    if not path.exists():
+        sys.exit(f"[ERROR] --ref-vcf does not exist: {path}")
+    try:
+        return pysam.VariantFile(str(path))
+    except (ValueError, OSError) as exc:
+        sys.exit(f"[ERROR] Cannot open --ref-vcf '{path}': {exc}")
+
+
+def resolve_contig(header: pysam.VariantHeader, chrom: str, source: Path) -> str:
+    """Match the block contig against the VCF header, case-insensitively.
+
+    The 'chr' prefix is never added or removed: a mismatch would silently fetch
+    nothing and leave the LD panel blank for the wrong reason.
+    """
+    declared = list(header.contigs)
+    for contig in declared:
+        if contig.lower() == chrom.lower():
+            return contig
+    if not declared:
+        warn(f"{source}: no ##contig lines; matching record CHROM against '{chrom}'.")
+        return chrom
+    visible = ", ".join(declared[:5]) + (" ..." if len(declared) > 5 else "")
+    sys.exit(f"[ERROR] {source}: contig '{chrom}' is not present in the VCF header "
+             f"(declared: {visible}). Use the same contig name as the tag table.")
+
+
+def is_biallelic(rec: pysam.VariantRecord) -> bool:
+    """Keep simple biallelic records; pysam returns ALT=None for ALT='.'."""
+    alts = rec.alts
+    if alts is None or len(alts) != 1:
+        return False
+    alt = alts[0]
+    return bool(alt) and alt not in (".", "*") and not alt.startswith("<")
+
+
+def make_key(rec: pysam.VariantRecord) -> VariantKey:
+    return (rec.chrom.lower(), rec.pos, rec.ref.upper(), rec.alts[0].upper())
+
+
+def haplotype_row(rec: pysam.VariantRecord, n_samples: int) -> Tuple[np.ndarray, int]:
+    """Encode gt[0]/gt[1] of every sample as a 0/1 haplotype row (missing -> REF)."""
+    row = np.zeros(2 * n_samples, dtype=np.int8)
+    n_unphased = 0
+    for index, sample in enumerate(rec.samples.values()):
+        gt = sample.get("GT")
+        if gt is None:
+            continue
+        if not sample.phased:
+            n_unphased += 1
+        if gt[0] is not None and gt[0] > 0:
+            row[2 * index] = 1
+        if len(gt) > 1 and gt[1] is not None and gt[1] > 0:
+            row[2 * index + 1] = 1
+    return row, n_unphased
+
+
+def pairwise_r2(haplotypes: np.ndarray) -> np.ndarray:
+    """Exact pairwise r2 between rows of a binary (M, 2N) haplotype matrix."""
+    n_variants = haplotypes.shape[0]
+    if n_variants == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    centered = haplotypes.astype(np.float64)
+    centered -= centered.mean(axis=1, keepdims=True)
+    norms = np.sqrt(np.einsum("ij,ij->i", centered, centered))
+    denominator = np.outer(norms, norms)
+    correlation = np.zeros((n_variants, n_variants), dtype=np.float64)
+    np.divide(centered @ centered.T, denominator, out=correlation, where=denominator > 0)
+    correlation = np.clip(correlation, -1.0, 1.0)
+    return correlation * correlation
+
+
+def load_block_r2(path: Path, chrom: str, start: int, end: int,
+                  tags: Sequence[TagVariant]) -> Tuple[np.ndarray, int, int, int]:
+    """Pairwise LD r2 of the block from one indexed fetch over its span.
+
+    Returns (r2, n_found, n_unphased, n_samples). Rows for tag variants absent
+    from the VCF stay NaN, so they blank out in the heatmap instead of being
+    drawn as "no LD"; the diagonals of the found rows are unaffected.
+    """
+    vcf = open_variant_file(path)
+    n_samples = len(vcf.header.samples)
+    if n_samples == 0:
+        vcf.close()
+        sys.exit("[ERROR] --ref-vcf must contain samples (phased genotypes).")
+    contig = resolve_contig(vcf.header, chrom, path)
+
+    wanted = {tag.key for tag in tags}
+    rows: Dict[VariantKey, np.ndarray] = {}
+    n_unphased = 0
+    try:
+        iterator = vcf.fetch(contig, start - 1, end)
+    except (ValueError, KeyError, OSError) as exc:
+        vcf.close()
+        sys.exit(f"[ERROR] {path}: indexed fetch failed for {contig}:{start:,}-{end:,} "
+                 f"({exc}). Panel b needs a tabix/CSI index; writing the LD panel from "
+                 f"an unindexed VCF would require a whole-file scan.")
+    for rec in iterator:
+        if rec.chrom.lower() != contig.lower() or not (start <= rec.pos <= end):
+            continue
+        if not is_biallelic(rec):
+            continue
+        key = make_key(rec)
+        if key not in wanted or key in rows:
+            continue
+        row, unphased = haplotype_row(rec, n_samples)
+        rows[key] = row
+        n_unphased += unphased
+        if len(rows) == len(wanted):
+            break
+    vcf.close()
+
+    r2 = np.full((len(tags), len(tags)), np.nan, dtype=np.float64)
+    found = [position for position, tag in enumerate(tags) if tag.key in rows]
+    if found:
+        subset = np.vstack([rows[tags[position].key] for position in found]).astype(np.int8)
+        r2[np.ix_(found, found)] = pairwise_r2(subset)
+    return r2, len(found), n_unphased, n_samples
+
+
+def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneExon]:
+    """Read exon intervals from a BED file and clip them to the block span.
+
+    BED is 0-based half-open, so start+1 is the first 1-based base and end is the
+    1-based inclusive end. Rows on other contigs are ignored, following the same
+    case-insensitive, prefix-preserving contig rule as the tag table. The fourth
+    BED column is used as the exon label; unnamed rows are numbered in file order.
+    """
+    exons: List[GeneExon] = []
+    with open(path) as handle:
+        for line_number, raw in enumerate(handle, start=1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split("\t") if "\t" in line else line.split()
+            if not fields or fields[0].lower() in ("track", "browser"):
+                continue
+            if len(fields) < 3:
+                warn(f"{path}:{line_number}: expected at least 3 BED columns; skipped.")
+                continue
+            if fields[0].lower() != chrom.lower():
+                continue
+            try:
+                exon_start = int(fields[1]) + 1
+                exon_end = int(fields[2])
+            except ValueError:
+                warn(f"{path}:{line_number}: non-integer BED coordinates; skipped.")
+                continue
+            if exon_end < exon_start:
+                warn(f"{path}:{line_number}: empty BED interval; skipped.")
+                continue
+            clipped_start = max(exon_start, start)
+            clipped_end = min(exon_end, end)
+            if clipped_end < clipped_start:
+                continue
+            label = fields[3].strip() if len(fields) > 3 and fields[3].strip() else str(len(exons) + 1)
+            exons.append((clipped_start, clipped_end, label))
+    if not exons:
+        warn(f"{path}: no exon intervals overlap {chrom}:{start:,}-{end:,}; "
+             f"the gene-model panel is omitted.")
+    return exons
+
+
+FST_COLUMNS = ("comparison", "variant_set", "fst", "fst_ci_low", "fst_ci_high",
+               "n_ref_samples", "n_kgp_samples")
+
+
+def load_fst_table(path: Path) -> List[Dict[str, object]]:
+    """Read .fst_summary.tsv into typed rows; NA cells become NaN.
+
+    ``block_id`` is optional: only a table written with --all-blocks carries it,
+    and a legacy table describes one captured block without saying which.
+    """
+    if not path.exists():
+        sys.exit(f"[ERROR] --fst-tsv does not exist: {path}")
+    with open(path, newline="") as handle:
+        reader = csv.DictReader(handle, delimiter="\t")
+        if reader.fieldnames is None:
+            sys.exit(f"[ERROR] {path} is empty")
+        sources = {name.strip().lower(): name for name in reader.fieldnames}
+        missing = [name for name in FST_COLUMNS if name not in sources]
+        if missing:
+            sys.exit(f"[ERROR] {path} is missing column(s): {', '.join(missing)}")
+        block_source = sources.get("block_id")
+        rows: List[Dict[str, object]] = []
+        for line_number, raw in enumerate(reader, start=2):
+            if not any(value.strip() for value in raw.values() if value):
+                continue
+            values = {name: raw[sources[name]] for name in FST_COLUMNS}
+            where = f"{path}:{line_number}"
+            fst = _to_float(values["fst"], f"{where} column fst")
+            block_id = (raw.get(block_source) or "").strip() if block_source else ""
+            rows.append({
+                "block_id": block_id or None,
+                "comparison": values["comparison"].strip(),
+                "variant_set": values["variant_set"].strip(),
+                "fst": float("nan") if fst is None else fst,
+                "fst_ci_low": _to_float(values["fst_ci_low"], f"{where} column fst_ci_low"),
+                "fst_ci_high": _to_float(values["fst_ci_high"], f"{where} column fst_ci_high"),
+                "n_ref_samples": _to_int(values["n_ref_samples"],
+                                         f"{where} column n_ref_samples") or 0,
+                "n_kgp_samples": _to_int(values["n_kgp_samples"],
+                                         f"{where} column n_kgp_samples") or 0,
+            })
+    if not rows:
+        sys.exit(f"[ERROR] {path} has no data rows")
+    return rows
+
+
+def _row_population(row: Dict[str, object]) -> str:
+    """Population of an fst_summary row ("REF_vs_EAS" -> "EAS")."""
+    comparison = str(row["comparison"])
+    return comparison[len("REF_vs_"):] if comparison.startswith("REF_vs_") else comparison
+
+
+def select_fst_rows(rows: Sequence[Dict[str, object]], block_id: Optional[str],
+                    tag_blocks: Sequence[str]) -> Tuple[List[Dict[str, object]],
+                                                       List[Dict[str, object]]]:
+    """Split FST rows into the plotted block's tag rows and the region-wide rows.
+
+    With --all-blocks the table holds one haplotype_tag_variants row per block and
+    population, so only the plotted block's rows may feed panel c and Figure 3;
+    mixing them would let the last row win silently. region_all rows are
+    region-wide and never filtered. A legacy table without block_id describes the
+    run's single captured block, which is the plotted block only when the tag
+    table has one block too.
+    """
+    tag_rows = [row for row in rows if row["variant_set"] == "haplotype_tag_variants"]
+    region_rows = [row for row in rows if row["variant_set"] == "region_all"]
+    available: List[str] = []
+    for row in tag_rows:
+        value = row.get("block_id")
+        if value and value not in available:
+            available.append(str(value))
+
+    if not available:
+        if tag_rows and len(tag_blocks) > 1:
+            warn("--fst-tsv has no block_id column: its haplotype_tag_variants rows "
+                 "describe the single captured block of the run that wrote it, so "
+                 "panel c and Figure 3 may not describe the plotted block.")
+        return tag_rows, region_rows
+    if block_id is None:
+        if len(available) > 1:
+            warn(f"--fst-tsv carries tag-set FST rows for several blocks "
+                 f"({', '.join(available)}) but --tag-tsv has no block_id column; "
+                 f"the tag-set FST is omitted.")
+            return [], region_rows
+        return tag_rows, region_rows
+    selected = [row for row in tag_rows if row.get("block_id") == block_id]
+    if not selected:
+        warn(f"--fst-tsv has no haplotype_tag_variants row for block '{block_id}' "
+             f"(available: {', '.join(available)}); its tag-set FST is omitted.")
+    return selected, region_rows
+
+
+def mean_sem(values: Sequence[Optional[float]]) -> Tuple[float, float]:
+    array = np.asarray([value for value in values
+                        if value is not None and np.isfinite(value)], dtype=np.float64)
+    if array.size == 0:
+        return float("nan"), float("nan")
+    mean = float(array.mean())
+    sem = float(array.std(ddof=1) / np.sqrt(array.size)) if array.size > 1 else 0.0
+    return mean, sem
+
+
+def _format_count(value: Optional[int]) -> str:
+    return f"{value:,}" if value is not None else "NA"
+
+
+def _format_float(value: float, digits: int) -> str:
+    return f"{value:.{digits}f}" if value is not None and np.isfinite(value) else "NA"
+
+
+def _label_left_edge(ax, renderer):
+    """Left edge (display units) of the y-axis label, or None when it has none."""
+    if not ax.get_ylabel():
+        return None
+    return float(ax.yaxis.label.get_window_extent(renderer).x0)
+
+
+def _panel_letter(ax, letter: str, left_px: float) -> None:
+    """Bold, upright, lowercase panel letter above the axes' y-axis label edge."""
+    letter_x = float(ax.transAxes.inverted().transform((left_px, 0.0))[0])
+    ax.annotate(letter, xy=(letter_x, 1.0), xycoords="axes fraction",
+                xytext=(0, 6), textcoords="offset points",
+                fontsize=8, fontweight="bold", ha="left", va="bottom",
+                color=COLOUR_TEXT, annotation_clip=False)
+
+
+def position_axis(span: int) -> Tuple[float, str, int]:
+    """Pick one position scale for panels a and b so narrow blocks stay readable.
+
+    Mb with three decimals resolves 1 kb, which is what a >=5-kb block needs;
+    shorter blocks switch to kb (100-bp resolution) and then bp so that six
+    evenly spread ticks never print the same label twice.
+    """
+    if span >= 5_000:
+        return 1e6, "Mb", 3
+    if span >= 500:
+        return 1e3, "kb", 1
+    return 1.0, "bp", 0
+
+
+def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
+                region_start: int, region_end: int, chrom: str,
+                scale: Tuple[float, str, int]) -> None:
+    """Panel a: optional gene model with tag-variant positions."""
+    ax.hlines(0.0, region_start, region_end, color=COLOUR_TEXT, lw=1.6, zorder=2)
+
+    if exons:
+        # Short exons are invisible at 100-kb scale, so each box is widened around
+        # its true centre to stay legible in the schematic.
+        min_width = max((region_end - region_start + 1) * 0.006, 1.0)
+        # Labels share one baseline; exons closer together than one label width
+        # are nudged sideways and tied back to their box with a short leader.
+        min_gap = (region_end - region_start + 1) * 0.022
+        previous_x: Optional[float] = None
+        for exon_start, exon_end, label in exons:
+            centre = (exon_start + exon_end) / 2.0
+            width = max(exon_end - exon_start + 1, min_width)
+            ax.add_patch(Rectangle((centre - width / 2.0, -0.16), width, 0.32,
+                                   facecolor=COLOUR_MUTED, edgecolor="none", zorder=3))
+            label_x = centre if previous_x is None else max(centre, previous_x + min_gap)
+            if abs(label_x - centre) > 1.0:
+                ax.plot([centre, label_x], [-0.18, -0.27], color=COLOUR_MUTED,
+                        lw=0.5, solid_capstyle="butt", clip_on=False, zorder=2)
+            ax.text(label_x, -0.30, label, ha="center", va="top", fontsize=5.8,
+                    color=COLOUR_MUTED)
+            previous_x = label_x
+
+    positions = np.asarray([info.pos for info in tag_infos], dtype=np.float64)
+    if positions.size:
+        span = int(positions.max() - positions.min() + 1)
+        ax.vlines(positions, 0.22, 0.96, color=COLOUR_ACCENT, lw=1.0, zorder=2)
+        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT,
+                   edgecolors="none", zorder=3)
+        ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {span:,} bp)",
+                color=COLOUR_ACCENT, fontsize=6.5, ha="left", va="bottom")
+
+    # Keep the original 500-bp breathing room at 100-kb scale, but shrink it on
+    # narrow blocks where it would otherwise dominate the plotted interval.
+    pad = min(500.0, max((region_end - region_start + 1) * 0.02, 1.0))
+    ax.set_xlim(region_start - pad, region_end + pad)
+    # Without a gene model there is nothing below the baseline, so drop the
+    # negative space that the exon boxes and their labels would otherwise need.
+    ax.set_ylim(-0.62 if exons else -0.05, 1.18)
+    ax.set_yticks([])
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.xaxis.set_major_formatter(
+        FuncFormatter(lambda value, _: f"{value / scale[0]:.{scale[2]}f}"))
+    # No genome build is claimed here: the tag table does not record one and the
+    # block span alone cannot prove GRCh38.
+    ax.set_xlabel(f"{chrom}:{region_start:,}-{region_end:,} position ({scale[1]})")
+
+
+def mean_pairwise_r2(tag_r2: np.ndarray) -> float:
+    """Mean of the unique off-diagonal pairwise LD r2 values (NaN when there is none)."""
+    matrix = np.asarray(tag_r2, dtype=np.float64)
+    if matrix.ndim != 2 or matrix.shape[0] < 2:
+        return float("nan")
+    values = matrix[np.triu_indices(matrix.shape[0], k=1)]
+    values = values[np.isfinite(values)]
+    return float(values.mean()) if values.size else float("nan")
+
+
+def _panel_ld(ax, tag_infos: Sequence[TagVariant], tag_r2: Optional[np.ndarray],
+              cmap: str, blank_reason: str, scale: Tuple[float, str, int]) -> None:
+    """Panel b: lower-triangle LD r2 heatmap of the block (blank without a matrix)."""
+    n_tags = len(tag_infos)
+    if n_tags == 0:
+        ax.text(0.5, 0.5, "No tag variants captured", ha="center", va="center",
+                transform=ax.transAxes)
+        ax.set_axis_off()
+        return
+    if tag_r2 is None:
+        ax.text(0.5, 0.5, blank_reason, ha="center", va="center",
+                fontsize=7, color=COLOUR_MUTED, transform=ax.transAxes, wrap=True)
+        ax.set_axis_off()
+        return
+
+    data = np.array(tag_r2, dtype=np.float64, copy=True)
+    # Both axes increase left-to-right and bottom-to-top, so the retained
+    # half-matrix is the visual lower-left triangle: mask the cells below the
+    # diagonal (i > j) and pin row 0 to the bottom edge (origin="lower").
+    mask = np.tril(np.ones_like(data, dtype=bool), k=-1) | ~np.isfinite(data)
+    masked = np.ma.array(data, mask=mask)
+    image = ax.imshow(masked, cmap=cmap, vmin=0.0, vmax=1.0, origin="lower",
+                      interpolation="nearest", aspect="auto")
+    colorbar = ax.figure.colorbar(image, ax=ax, fraction=0.046, pad=0.03)
+    colorbar.set_label("Pairwise LD r²", fontsize=7)
+    colorbar.ax.tick_params(labelsize=7)
+
+    # Masking the upper triangle leaves that corner blank, so the block mean can
+    # sit there at a readable size without covering a single cell.
+    mean_r2 = mean_pairwise_r2(tag_r2)
+    ax.text(0.03, 0.97,
+            f"Mean LD r² = {mean_r2:.3f}" if np.isfinite(mean_r2) else "Mean LD r² = n/a",
+            transform=ax.transAxes, ha="left", va="top", fontsize=7)
+
+    # Evenly spread a fixed number of ticks: appending the last index to a
+    # regular grid leaves the final two labels only a hair apart at 183 mm.
+    ticks = np.unique(np.round(np.linspace(0, n_tags - 1, min(n_tags, 6))).astype(int)).tolist()
+    labels = [f"{tag_infos[index].pos / scale[0]:.{scale[2]}f}" for index in ticks]
+    ax.set_xticks(ticks)
+    ax.set_yticks(ticks)
+    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=6.5)
+    ax.set_yticklabels(labels, fontsize=6.5)
+    ax.set_xlabel(f"Tag variant position ({scale[1]})", fontsize=7)
+    ax.set_ylabel(f"Tag variant position ({scale[1]})", fontsize=7)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+
+def _panel_frequency(ax, n_ref: Optional[int], n_nipt: Optional[int],
+                     ref_values: Sequence[Optional[float]],
+                     nipt_values: Sequence[Optional[float]],
+                     pops: Sequence[str], pop_values: Dict[str, Sequence[Optional[float]]],
+                     pop_samples: Dict[str, int], fst_tag: Dict[str, float]) -> None:
+    """Panel c: mean tag-variant AF in the reference, NIPT and 1KGP cohorts."""
+    # Every cohort gets three lines so the tick labels share one baseline: name,
+    # sample count and, for the 1KGP populations, the FST against the reference.
+    categories = [f"{REF_LABEL}\nn={_format_count(n_ref)}\n",
+                  f"{NIPT_LABEL}\nn={_format_count(n_nipt)}\n"]
+    means: List[float] = []
+    errors: List[float] = []
+    ref_mean, ref_sem = mean_sem(ref_values)
+    means.append(ref_mean)
+    errors.append(ref_sem)
+    nipt_mean, nipt_sem = mean_sem(nipt_values)
+    means.append(nipt_mean)
+    errors.append(nipt_sem)
+    for pop in pops:
+        mean, sem = mean_sem(pop_values.get(pop, ()))
+        fst = fst_tag.get(pop, float("nan"))
+        # This panel never shows an interval, so a negative estimate would read as a
+        # real deficit; it is displayed as zero and stays raw in the tables.
+        fst_label = _format_fst(fst, floor_zero=True) if np.isfinite(fst) else "NA"
+        categories.append(f"{pop}\nn={_format_count(pop_samples.get(pop))}\n{fst_label}")
+        means.append(mean)
+        errors.append(sem)
+
+    x_positions = np.arange(len(categories))
+    # Blue and red identify the two study cohorts; the 1KGP rows stay grey
+    # because the x-axis labels, not the hue, carry their identity.
+    palette = [COLOUR_PRIMARY, COLOUR_ACCENT] + [COLOUR_GREY] * max(len(categories) - 2, 0)
+    heights = np.asarray([0.0 if not np.isfinite(value) else value * 100.0 for value in means])
+    yerr = np.asarray([0.0 if not np.isfinite(value) else value * 100.0 for value in errors])
+    ax.bar(x_positions, heights, yerr=yerr, capsize=2.0, color=palette[:len(categories)],
+           edgecolor="white", linewidth=0.6, zorder=2)
+
+    y_limit = max(float(np.nanmax(heights + yerr)) if len(heights) else 0.0, 0.1)
+    for x_value, height, error, mean in zip(x_positions, heights, yerr, means):
+        if not np.isfinite(mean):
+            ax.text(x_value, 0.02 * y_limit, "NA", ha="center", va="bottom", fontsize=6.5)
+            continue
+        ax.text(x_value, height + error + 0.02 * y_limit, f"{mean * 100:.2f}",
+                ha="center", va="bottom", fontsize=6.5)
+
+    ax.set_xticks(x_positions)
+    ax.set_xticklabels(categories, rotation=0, ha="center", fontsize=5.6)
+    ax.set_ylabel("Mean tag-variant AF (%)", fontsize=7)
+    ax.set_ylim(0, y_limit * 1.55)
+    # Nature asks for axis lines and tick marks but avoids background gridlines;
+    # the open frame (no top/right spine) follows the house plotting style.
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+
+def plot_figure1(path: Path, tag_infos: Sequence[TagVariant],
+                 tag_r2: Optional[np.ndarray], n_ref: Optional[int], n_nipt: Optional[int],
+                 ref_values: Sequence[Optional[float]],
+                 nipt_values: Sequence[Optional[float]], pops: Sequence[str],
+                 pop_values: Dict[str, Sequence[Optional[float]]],
+                 pop_samples: Dict[str, int], fst_tag: Dict[str, float],
+                 region_start: int, region_end: int, chrom: str,
+                 exons: Sequence[GeneExon], cmap: str, blank_reason: str) -> None:
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 7,
+        "axes.linewidth": 0.8,
+        "pdf.fonttype": 42,
+        "savefig.dpi": 300,
+    })
+    # Double-column width for Nature Portfolio journals: 183 mm. The height is
+    # set so panel b's heatmap axes stay square once the colorbar has taken its
+    # share of the cell; hspace keeps panel a close to b/c below it and the wide
+    # c column keeps the three-line tick labels of panel c from touching.
+    figure = plt.figure(figsize=(8.0, 4.4))
+    grid = figure.add_gridspec(2, 2, height_ratios=(1.05, 2.35),
+                               width_ratios=(1.0, 1.44),
+                               hspace=0.55, wspace=0.55)
+    ax_a = figure.add_subplot(grid[0, :])
+    ax_b = figure.add_subplot(grid[1, 0])
+    ax_c = figure.add_subplot(grid[1, 1])
+
+    scale = position_axis(region_end - region_start + 1)
+    _panel_gene(ax_a, tag_infos, exons, region_start, region_end, chrom, scale)
+    _panel_ld(ax_b, tag_infos, tag_r2, cmap, blank_reason, scale)
+    _panel_frequency(ax_c, n_ref, n_nipt, ref_values, nipt_values, pops,
+                     pop_values, pop_samples, fst_tag)
+
+    # Letters are added last because their anchor is the left edge of each
+    # y-axis label, which is only known after everything is laid out. Panel a
+    # has no y-axis label, and panel b has none when it is left blank, so both
+    # fall back to the first panel that does have one.
+    figure.canvas.draw()
+    renderer = figure.canvas.get_renderer()
+    edges = {id(axis): _label_left_edge(axis, renderer) for axis in (ax_a, ax_b, ax_c)}
+    shared_left = next((edges[id(axis)] for axis in (ax_b, ax_c, ax_a)
+                        if edges[id(axis)] is not None),
+                       float(ax_b.get_window_extent(renderer).x0))
+    for axis, letter in ((ax_a, "a"), (ax_b, "b"), (ax_c, "c")):
+        own_left = edges[id(axis)]
+        _panel_letter(axis, letter, own_left if own_left is not None else shared_left)
+
+    # Crop to the drawn content so the page has no empty margins; the trimmed
+    # page is still under the 183 mm double-column limit, so nothing is rescaled.
+    figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
+    plt.close(figure)
+
+
+def _shown_fst(value: float, floor_zero: bool = False) -> float:
+    """Estimate as read off a figure, optionally floored at zero (see analyze)."""
+    if floor_zero and np.isfinite(value):
+        return max(0.0, float(value))
+    return float(value)
+
+
+def _format_fst(value: float, floor_zero: bool = False) -> str:
+    """Format an FST estimate at four decimals without a distracting negative zero."""
+    text = f"{_shown_fst(value, floor_zero):.4f}"
+    return "0.0000" if text == "-0.0000" else text
+
+
+def _sort_pops_by_fst(pops: Sequence[str],
+                      rows_by_pop: Dict[str, Dict[str, Dict[str, object]]]) -> List[str]:
+    """Order populations by region-wide FST, ascending, with NA estimates last."""
+    def value(pop: str, variant_set: str) -> float:
+        try:
+            number = float(rows_by_pop[pop].get(variant_set, {}).get("fst"))
+        except (TypeError, ValueError):
+            return float("inf")
+        return number if np.isfinite(number) else float("inf")
+
+    return sorted((pop for pop in pops if pop in rows_by_pop),
+                  key=lambda pop: (value(pop, "region_all"),
+                                   value(pop, "haplotype_tag_variants"), pop))
+
+
+def plot_fst_comparison(path: Path, pops: Sequence[str],
+                        fst_rows: Sequence[Dict[str, object]],
+                        pop_samples: Dict[str, int], n_ref: int,
+                        show_ci: bool = True) -> bool:
+    """Double-column Hudson FST dumbbell: tag set against the region-wide union.
+
+    Returns True when a figure was written, False when no population had both
+    variant sets and the figure was skipped.
+    """
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 7,
+        "axes.linewidth": 0.8,
+        "pdf.fonttype": 42,
+        "savefig.dpi": 300,
+    })
+    tag_colour = COLOUR_ACCENT
+    region_colour = COLOUR_PRIMARY
+
+    rows_by_pop: Dict[str, Dict[str, Dict[str, object]]] = {}
+    for row in fst_rows:
+        rows_by_pop.setdefault(_row_population(row), {})[str(row["variant_set"])] = row
+
+    # Rows run top to bottom in increasing region-wide FST.
+    visible_pops = _sort_pops_by_fst(pops, rows_by_pop)
+    complete = [pop for pop in visible_pops
+                if "haplotype_tag_variants" in rows_by_pop[pop]
+                and "region_all" in rows_by_pop[pop]]
+    dropped = [pop for pop in visible_pops if pop not in complete]
+    if dropped:
+        warn(f"FST rows without both variant sets are skipped: {', '.join(dropped)}")
+    visible_pops = complete
+    if not visible_pops:
+        warn(f"No usable FST rows for {path}; the FST comparison figure is skipped.")
+        return False
+
+    def vector(variant_set: str, field: str) -> np.ndarray:
+        values = []
+        for pop in visible_pops:
+            number = rows_by_pop[pop][variant_set][field]
+            values.append(float("nan") if number is None else float(number))
+        return np.asarray(values, dtype=np.float64)
+
+    tag_values = vector("haplotype_tag_variants", "fst")
+    region_values = vector("region_all", "fst")
+    tag_low = vector("haplotype_tag_variants", "fst_ci_low")
+    tag_high = vector("haplotype_tag_variants", "fst_ci_high")
+    region_low = vector("region_all", "fst_ci_low")
+    region_high = vector("region_all", "fst_ci_high")
+
+    # Without CI the right-hand column is a bare number with nothing to explain a
+    # minus sign, so a negative estimate (no differentiation, only sampling noise)
+    # is drawn and printed as zero. With CI the interval itself shows that zero is
+    # inside it, so the raw estimate stays. The table always keeps the raw value.
+    floor_zero = not show_ci
+    tag_shown = np.asarray([_shown_fst(value, floor_zero) for value in tag_values])
+    region_shown = np.asarray([_shown_fst(value, floor_zero) for value in region_values])
+
+    # Without CI error bars the axis can follow the point estimates alone, which
+    # keeps the estimates from being squeezed against the left edge.
+    arrays = [tag_shown, region_shown]
+    if show_ci:
+        arrays.extend([tag_low, tag_high, region_low, region_high])
+    finite = np.concatenate([array[np.isfinite(array)] for array in arrays])
+
+    if finite.size:
+        low = min(0.0, float(finite.min()))
+        high = max(0.0, float(finite.max()))
+    else:
+        low, high = -0.05, 0.05
+
+    margin = max(high - low, 0.05) * 0.12
+    # A floored figure has nothing to the left of zero, so it gets a token pad
+    # there instead of a full margin of empty plot.
+    left_edge = low - margin * (0.15 if floor_zero and low == 0.0 else 1.0)
+
+    figure = plt.figure(figsize=(7.2, 3.5))
+    ax = figure.add_axes([0.12, 0.17, 0.63, 0.74])
+    text_transform = ax.get_yaxis_transform()
+
+    # y grows downwards, so y - offset sits visually above the row centre. The tag
+    # marker is drawn last and the region marker is hollow, so a near-zero tag value
+    # stays visible when both estimates almost coincide.
+    def draw_ci(x: float, row_y: float, low_ci: Optional[float],
+                high_ci: Optional[float], colour: str) -> None:
+        if not show_ci or low_ci is None or high_ci is None:
+            return
+        if not (np.isfinite(low_ci) and np.isfinite(high_ci)):
+            return
+        ax.errorbar([x], [row_y],
+                    xerr=[[max(x - low_ci, 0.0)], [max(high_ci - x, 0.0)]],
+                    fmt="none", ecolor=colour, elinewidth=0.9,
+                    capsize=2.2, capthick=0.9, zorder=2)
+
+    def value_label(value: float, low_ci: Optional[float], high_ci: Optional[float]) -> str:
+        if (not show_ci or low_ci is None or high_ci is None
+                or not (np.isfinite(low_ci) and np.isfinite(high_ci))):
+            return _format_fst(value)
+        return (f"{_format_fst(value)}  "
+                f"[{_format_fst(low_ci)}, {_format_fst(high_ci)}]")
+
+    y_positions = np.arange(len(visible_pops), dtype=np.float64)
+    for y, tag_value, region_value, t_low, t_high, r_low, r_high in zip(
+            y_positions, tag_shown, region_shown, tag_low, tag_high,
+            region_low, region_high
+    ):
+        if np.isfinite(tag_value) and np.isfinite(region_value):
+            ax.plot([tag_value, region_value], [y, y], color=COLOUR_LINK, lw=1.0, zorder=1)
+
+        if np.isfinite(region_value):
+            draw_ci(region_value, y, r_low, r_high, region_colour)
+            ax.scatter([region_value], [y], s=40, marker="s", facecolors="none",
+                       edgecolors=region_colour, linewidths=1.2, zorder=3)
+            ax.text(1.04, y + 0.17, value_label(region_value, r_low, r_high),
+                    transform=text_transform, ha="left", va="center",
+                    fontsize=6.0, fontfamily="DejaVu Sans Mono", color=region_colour)
+
+        if np.isfinite(tag_value):
+            draw_ci(tag_value, y, t_low, t_high, tag_colour)
+            ax.scatter([tag_value], [y], s=36, marker="o", color=tag_colour,
+                       edgecolors="white", linewidths=0.8, zorder=4)
+            ax.text(1.04, y - 0.17, value_label(tag_value, t_low, t_high),
+                    transform=text_transform, ha="left", va="center",
+                    fontsize=6.0, fontfamily="DejaVu Sans Mono", color=tag_colour)
+
+    ax.text(1.04, -0.62, "F$_{ST}$  [95% CI]" if show_ci else "F$_{ST}$",
+            transform=text_transform, ha="left", va="center", fontsize=6.0,
+            color=COLOUR_TEXT)
+
+    ax.axvline(0.0, color=COLOUR_TEXT, ls="--", lw=0.8, zorder=1)
+    ax.set_xlim(left_edge, high + margin)
+    ax.set_ylim(len(visible_pops) - 0.5, -0.75)
+    ax.set_yticks(y_positions)
+    ax.set_yticklabels([f"{pop} (N={pop_samples.get(pop, 0):,})" for pop in visible_pops],
+                       fontsize=7.0)
+    ax.set_xlabel(
+        f"$F_{{ST}}$ (ratio of averages) of the {REF_LABEL} (N={n_ref:,}) "
+        "against 1KGP super-populations",
+        fontsize=7
+    )
+    ax.set_axisbelow(True)
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.tick_params(axis="y", length=0, pad=2)
+
+    handles = [Line2D([], [], marker="o", linestyle="", color=tag_colour,
+                      label="Haplotype tag variants"),
+               Line2D([], [], marker="s", linestyle="", markerfacecolor="white",
+                      markeredgecolor=region_colour, label="Region-wide")]
+    ax.legend(handles=handles, loc="upper right", fontsize=6.0, frameon=False,
+              handletextpad=0.4, borderaxespad=0.2)
+
+    # Crop to the drawn content so the page has no empty margins (see Figure 1).
+    figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
+    plt.close(figure)
+    return True
+
+
+def _resolve_cmap(name: str):
+    """Validate --cmap and return the colormap (works across matplotlib versions)."""
+    try:
+        return matplotlib.colormaps[name]
+    except (AttributeError, KeyError):
+        try:
+            return plt.get_cmap(name)
+        except ValueError:
+            sys.exit(f"[ERROR] Unknown --cmap '{name}'; pass any matplotlib colormap name.")
+
+
+def _ordered_pops(pop_columns: Sequence[str]) -> List[str]:
+    """1KGP display order first, then any extra population in header order."""
+    known = {pop.upper() for pop in SUPER_POP_ORDER}
+    by_upper = {pop.upper(): pop for pop in pop_columns}
+    ordered = [by_upper[pop.upper()] for pop in SUPER_POP_ORDER if pop.upper() in by_upper]
+    return ordered + [pop for pop in pop_columns if pop.upper() not in known]
+
+
+def _sample_count(an_values: Sequence[Optional[int]]) -> Optional[int]:
+    """Recover the cohort size from AN = 2N (AN shrinks when genotypes are missing)."""
+    called = [value for value in an_values if value is not None and value > 0]
+    return max(called) // 2 if called else None
+
+
+def main() -> None:
+    args = parse_args()
+    if args.block_id is not None:
+        args.block_id = args.block_id.strip() or None
+    for label, path in (("--tag-tsv", args.tag_tsv), ("--ref-vcf", args.ref_vcf),
+                        ("--fst-tsv", args.fst_tsv), ("--gene-model", args.gene_model)):
+        if path is not None and not path.exists():
+            sys.exit(f"[ERROR] {label} does not exist: {path}")
+    cmap_name = _resolve_cmap(args.cmap).name
+
+    table = read_tag_table(args.tag_tsv)
+    block_id, block_rows = select_block(table, args.block_id)
+    tags, chrom, region_start, region_end = build_tag_variants(table, block_rows)
+    title = f"block '{block_id}'" if block_id is not None else "tag set"
+    log(f"{args.tag_tsv}: {title} with {len(tags)} tag variant(s) on "
+        f"{chrom}:{region_start:,}-{region_end:,} "
+        f"({region_end - region_start + 1:,} bp).")
+
+    exons: List[GeneExon] = []
+    if args.gene_model is not None:
+        exons = load_gene_model(args.gene_model, chrom, region_start, region_end)
+        log(f"Gene model: {len(exons)} exon interval(s) from {args.gene_model}.")
+
+    r2: Optional[np.ndarray] = None
+    blank_reason = "LD r² heatmap requires --ref-vcf"
+    if args.ref_vcf is None:
+        warn("No --ref-vcf supplied; Figure 1 panel b (LD heatmap) is left blank.")
+    else:
+        r2, n_found, n_unphased, n_samples = load_block_r2(
+            args.ref_vcf, chrom, region_start, region_end, tags)
+        log(f"LD: {n_found}/{len(tags)} tag variant(s) found in {args.ref_vcf} "
+            f"({n_samples:,} samples), fetched from {chrom}:{region_start:,}-{region_end:,}.")
+        if n_found < len(tags):
+            warn(f"{len(tags) - n_found} tag variant(s) are absent from --ref-vcf; "
+                 f"their heatmap rows are blank and excluded from Mean LD r².")
+        if n_unphased:
+            warn(f"{n_unphased:,} tag-variant genotypes are unphased; their allele order "
+                 f"is taken as stored in the VCF, so the LD panel inherits that ordering "
+                 f"and only phased input gives a meaningful r².")
+        if n_found == 0:
+            r2 = None
+            blank_reason = "No tag variant of this block was found in --ref-vcf"
+
+    fst_rows = load_fst_table(args.fst_tsv) if args.fst_tsv is not None else []
+    block_ids = block_values(table)
+    tag_fst_rows, region_fst_rows = select_fst_rows(fst_rows, block_id, block_ids)
+    fst_blocks = [str(row["block_id"]) for row in tag_fst_rows if row.get("block_id")]
+    if fst_blocks:
+        log(f"F_ST: panel c and Figure 3 use the haplotype_tag_variants rows of "
+            f"{', '.join(dict.fromkeys(fst_blocks))}; region_all rows stay "
+            f"block-independent.")
+
+    fst_tag: Dict[str, float] = {}
+    pop_samples: Dict[str, int] = {}
+    n_ref_from_fst: Optional[int] = None
+    fst_pops: List[str] = []
+    for row in fst_rows:
+        pop = _row_population(row)
+        if pop not in fst_pops:
+            fst_pops.append(pop)
+        pop_samples[pop] = int(row["n_kgp_samples"])
+        if n_ref_from_fst is None or int(row["n_ref_samples"]) > n_ref_from_fst:
+            n_ref_from_fst = int(row["n_ref_samples"])
+    for row in tag_fst_rows:
+        fst_tag[_row_population(row)] = float(row["fst"])
+
+    pop_columns = [table.header[position][3:] for position, name in enumerate(table.names)
+                   if name.startswith("af_") and len(table.header[position]) > 3]
+    pops = _ordered_pops(pop_columns)
+    if not pops:
+        warn("The tag table carries no af_<population> columns; panel c shows only the "
+             "reference and NIPT cohorts.")
+
+    n_ref = _sample_count([_to_int(row[table.index["ref_an"]], "ref_an")
+                           for _, row in block_rows]) if "ref_an" in table.index else None
+    if n_ref is None:
+        n_ref = n_ref_from_fst
+    n_nipt = _sample_count([_to_int(row[table.index["nipt_an"]], "nipt_an")
+                            for _, row in block_rows]) if "nipt_an" in table.index else None
+
+    pop_values: Dict[str, List[Optional[float]]] = {
+        pop: [tag.pop_af.get(pop) for tag in tags] for pop in pops
+    }
+    # FST rows for a population the tag table has no AF column for would draw an
+    # empty bar; name them once instead of hiding them silently.
+    orphan_pops = [pop for pop in fst_tag if pop not in pop_values]
+    if orphan_pops:
+        warn(f"--fst-tsv has FST rows without af_ columns in --tag-tsv: "
+             f"{', '.join(orphan_pops)}.")
+
+    args.out_prefix.parent.mkdir(parents=True, exist_ok=True)
+    figure1 = Path(f"{args.out_prefix}.Figure1_LD_FST.pdf")
+    plot_figure1(figure1, tags, r2, n_ref, n_nipt,
+                 [tag.ref_af for tag in tags], [tag.nipt_af for tag in tags],
+                 pops, pop_values, pop_samples, fst_tag,
+                 region_start, region_end, chrom, exons, cmap_name, blank_reason)
+    log(f"Wrote {figure1}")
+
+    if not fst_rows:
+        return
+    usable_region_rows = [row for row in region_fst_rows
+                          if np.isfinite(float(row["fst"]))]
+    if not usable_region_rows:
+        warn("--fst-tsv has no usable region_all row; Figure 3 is skipped.")
+        return
+    figure3 = Path(f"{args.out_prefix}.Figure3_FST_Comparison.pdf")
+    if plot_fst_comparison(figure3, fst_pops, tag_fst_rows + usable_region_rows,
+                           pop_samples, n_ref_from_fst or 0, show_ci=not args.no_fst_ci):
+        log(f"Wrote {figure3}")
+
+
+if __name__ == "__main__":
+    main()
