@@ -14,7 +14,9 @@ ALT; OTHER_ALT denotes a non-target sequence ALT without the target ALT. All oth
 calls are MISSING. Multiple samples or records are aggregated with ALT-sharing
 states taking priority, not by joint genotyping or haplotype inference.
 Match_Pct is the percentage of callable loci sharing the target ALT, not an
-estimate of archaic introgression.
+estimate of archaic introgression. With --group-col the per-SNP table keeps that
+column as its first field and the summary is reported per group in first-seen
+order instead of as one overall total.
 
 
 Example
@@ -34,6 +36,7 @@ python3 check_archaic_match.py \
 import argparse
 import csv
 import sys
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import pysam
@@ -51,6 +54,7 @@ def parse_args() -> argparse.Namespace:
             "No FILTER/GQ/DP filtering or gVCF reference-block expansion is performed. "
             "Complete GTs are aggregated across samples by any-carrier status. "
             "Match_Pct is ALT-sharing among callable loci, not an introgression estimate. "
+            "With --group-col the summary is per group value instead of overall. "
             "Statuses: HOM_ALT, HET_ALT, HAP_ALT, OTHER_ALT, HOM_REF, HAP_REF, MISSING."
         ),
     )
@@ -72,6 +76,17 @@ def parse_args() -> argparse.Namespace:
         "--output",
         default="archaic_match.tsv",
         help="Output TSV path for per-SNP matching details (default: archaic_match.tsv).",
+    )
+    parser.add_argument(
+        "--group-col",
+        default=None,
+        help=("Optional tag-TSV column (e.g. block_id) used to group the summary; "
+              "without it a single overall summary is printed."),
+    )
+    parser.add_argument(
+        "--summary-out",
+        default=None,
+        help="Optional TSV path for the per-group summary table (requires --group-col).",
     )
     return parser.parse_args()
 
@@ -184,7 +199,8 @@ def fetch_locus_status(
     return aggregate_statuses(matched_states)
 
 
-def load_tag_snps(tag_tsv_path: str) -> Tuple[List[Dict[str, str]], bool]:
+def load_tag_snps(tag_tsv_path: str,
+                  group_col: Optional[str] = None) -> Tuple[List[Dict[str, str]], bool]:
     rows: List[Dict[str, str]] = []
     with open(tag_tsv_path, "r", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh, delimiter="\t")
@@ -202,6 +218,16 @@ def load_tag_snps(tag_tsv_path: str) -> Tuple[List[Dict[str, str]], bool]:
         for req in required:
             if req not in lower_map:
                 sys.exit(f"[ERROR] Missing required column '{req}' in {tag_tsv_path}")
+
+        group_key: Optional[str] = None
+        if group_col is not None:
+            group_key = group_col.strip().lower()
+            if not group_key:
+                sys.exit("[ERROR] --group-col must not be empty")
+            if group_key in required + ("rsid",):
+                sys.exit(f"[ERROR] --group-col '{group_col}' conflicts with an output column")
+            if group_key not in lower_map:
+                sys.exit(f"[ERROR] Missing group column '{group_col}' in {tag_tsv_path}")
         
         has_rsid = "rsid" in lower_map
         for raw in reader:
@@ -214,6 +240,12 @@ def load_tag_snps(tag_tsv_path: str) -> Tuple[List[Dict[str, str]], bool]:
             ref = (raw[lower_map["ref"]] or "").strip().upper()
             alt = (raw[lower_map["alt"]] or "").strip().upper()
             rsid = (raw[lower_map["rsid"]] or "").strip() if has_rsid else ""
+            group = ""
+            if group_key is not None:
+                group = (raw[lower_map[group_key]] or "").strip()
+                if not group:
+                    sys.exit(f"[ERROR] Missing value for group column '{group_col}' "
+                             f"at line {line_no} in {tag_tsv_path}")
 
             if not chrom or not pos_str or not ref or not alt:
                 sys.exit(f"[ERROR] Missing required value at line {line_no} in {tag_tsv_path}")
@@ -230,22 +262,45 @@ def load_tag_snps(tag_tsv_path: str) -> Tuple[List[Dict[str, str]], bool]:
             if pos < 1:
                 sys.exit(f"[ERROR] Position must be >= 1 at line {line_no}, got {pos}")
 
-            rows.append({
+            entry = {
                 "chrom": chrom,
                 "pos": str(pos),
                 "pos_int": str(pos),
                 "ref": ref,
                 "alt": alt,
                 "rsid": rsid,
-            })
+            }
+            if group_key is not None:
+                entry["group"] = group
+            rows.append(entry)
 
     return rows, has_rsid
 
 
+def summary_fields(stats: Dict[str, int]) -> List[str]:
+    """Total, covered, ALT-shared counts and the Match_Pct string of one dataset."""
+    total = stats["total"]
+    covered = stats["covered"]
+    shared = stats["alt_shared"]
+    pct = f"{(shared / covered) * 100:.2f}%" if covered > 0 else "NA"
+    return [str(total), str(covered), str(shared), pct]
+
+
 def main() -> None:
     args = parse_args()
+    group_col = args.group_col.strip() if args.group_col is not None else None
+    if group_col is not None and not group_col:
+        sys.exit("[ERROR] --group-col must not be empty")
+    if args.summary_out is not None and group_col is None:
+        sys.exit("[ERROR] --summary-out requires --group-col")
+    if args.summary_out is not None:
+        summary_path = Path(args.summary_out).expanduser()
+        if not summary_path.parent.is_dir():
+            sys.exit(f"[ERROR] Directory for --summary-out does not exist: {summary_path.parent}")
+        if summary_path.resolve() == Path(args.output).expanduser().resolve():
+            sys.exit("[ERROR] --summary-out must differ from --output")
     archaic_specs = parse_archaic_specs(args.archaic)
-    tag_rows, has_rsid = load_tag_snps(args.tag_tsv)
+    tag_rows, has_rsid = load_tag_snps(args.tag_tsv, group_col)
 
     vcfs: List[Tuple[str, pysam.VariantFile]] = []
     for name, path in archaic_specs:
@@ -264,16 +319,31 @@ def main() -> None:
         name: {"total": len(tag_rows), "covered": 0, "alt_shared": 0}
         for name, _ in vcfs
     }
+    group_order: List[str] = []
+    group_stats: Dict[str, Dict[str, Dict[str, int]]] = {}
 
     base_cols = ["chrom", "pos", "ref", "alt"] + (["rsid"] if has_rsid else [])
     status_cols = [f"{name}_status" for name, _ in vcfs]
-    out_cols = base_cols + status_cols
+    if group_col is not None and group_col in status_cols:
+        sys.exit(f"[ERROR] --group-col '{group_col}' conflicts with an output column")
+    out_cols = ([group_col] if group_col is not None else []) + base_cols + status_cols
 
     out_rows: List[Dict[str, str]] = []
     try:
         for row in tag_rows:
             pos = int(row["pos_int"])
             out_row: Dict[str, str] = {col: row[col] for col in base_cols}
+            group_entry: Optional[Dict[str, Dict[str, int]]] = None
+            if group_col is not None:
+                group = row["group"]
+                out_row = {group_col: group, **out_row}
+                if group not in group_stats:
+                    group_order.append(group)
+                    group_stats[group] = {
+                        name: {"total": 0, "covered": 0, "alt_shared": 0}
+                        for name, _ in vcfs
+                    }
+                group_entry = group_stats[group]
 
             for name, vf in vcfs:
                 try:
@@ -281,11 +351,17 @@ def main() -> None:
                 except ValueError as exc:
                     sys.exit(f"[ERROR] Dataset '{name}': {exc}")
                 out_row[f"{name}_status"] = status
+                if group_entry is not None:
+                    group_entry[name]["total"] += 1
 
                 if status != "MISSING":
                     stats[name]["covered"] += 1
+                    if group_entry is not None:
+                        group_entry[name]["covered"] += 1
                     if status in SHARED_STATUSES:
                         stats[name]["alt_shared"] += 1
+                        if group_entry is not None:
+                            group_entry[name]["alt_shared"] += 1
 
             out_rows.append(out_row)
     finally:
@@ -297,14 +373,27 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(out_rows)
 
-    print("Archaic\tTotal_Variants\tCovered_Variants\tALT_Shared\tMatch_Pct")
-    for name, _ in archaic_specs:
-        st = stats[name]
-        total = st["total"]
-        covered = st["covered"]
-        shared = st["alt_shared"]
-        pct = f"{(shared / covered) * 100:.2f}%" if covered > 0 else "NA"
-        print(f"{name}\t{total}\t{covered}\t{shared}\t{pct}")
+    if group_col is None:
+        print("Archaic\tTotal_Variants\tCovered_Variants\tALT_Shared\tMatch_Pct")
+        for name, _ in archaic_specs:
+            print("\t".join([name] + summary_fields(stats[name])))
+        return
+
+    summary_lines = [[group_col, "Archaic", "Total_Variants", "Covered_Variants",
+                      "ALT_Shared", "Match_Pct"]]
+    for group in group_order:
+        for name, _ in archaic_specs:
+            summary_lines.append([group, name] + summary_fields(group_stats[group][name]))
+    for line in summary_lines:
+        print("\t".join(line))
+
+    if args.summary_out is not None:
+        try:
+            with open(args.summary_out, "w", encoding="utf-8", newline="") as summary_fh:
+                writer = csv.writer(summary_fh, delimiter="\t", lineterminator="\n")
+                writer.writerows(summary_lines)
+        except OSError as exc:
+            sys.exit(f"[ERROR] Cannot write --summary-out {args.summary_out}: {exc}")
 
 
 if __name__ == "__main__":

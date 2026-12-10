@@ -25,7 +25,59 @@ All VCF/BCF input is read with pysam.VariantFile only. Every input must use
 the same contig name as --region: comparisons are case-insensitive, but the
 'chr' prefix is never added or removed.
 
-Author: Shujia Huang
+
+
+重要注意事项备忘录
+---------------
+
+## haplotype_row 代码的实际处理逻辑:
+
+- 样本 i 的 `GT[0]` 写入第 2i 列、`GT[1]` 写入第 2i+1 列；
+- 缺失等位按 0 (REF) 处理;
+- 未定相只累加计数，不改变行为。
+
+## 依赖单倍型的输出：未定相时不可信
+
+1. **LD 与 tag 选择**。pairwise_r2 把 2N 列当作 2N 条真实染色体算 Pearson r²。若参考 VCF 未定相，`GT[0]/GT[1]` 只是存储顺序：
+   - 如果某批位点在所有样本里都写成 `0/1`，真实无 LD 的位点会被算成 r²≈1;
+   - 反之真实连锁关系也会被打散。
+   
+由于 tag 集来自 `connected_components(r2, --r2-thresh)`, `mean_r2_to_other_tags`、`min_r2_to_other_tags` 也来自这个矩阵，**未定相参考面板得到的 block/tag 结论没有统计意义**。
+
+2. **携带者与单倍型频率**。carrier_stats 先把每个 tag 的 0/1 在“每条单倍型”上取平均，再以 0.80 判完整携带、0.20 起判 partial, 并按 `pairs = scores.reshape(-1, 2)` 分 HOM/HET。
+
+未定相时:
+   - 若各杂合位点存储顺序恰好一致, HET 样本会碰巧表现为 `0|1`，结果看似正确；
+   - 只要顺序在不同位点间不一致, ALT 剂量被摊到两条“伪单倍型”，每条都低于 0.80, **真实完整携带者会被降为 partial 或直接不计为携带者**。
+   
+因此 `ref_carriers`/`ref_hap_freq`、`nipt_carriers`/`nipt_hap_freq`（含 `--all-blocks` 的区块统计）在未定相时是不准确的。
+
+
+## 不依赖相位的输出：未定相基本不影响
+
+`ref_ac/ref_an/ref_af`、`nipt_ac/nipt_an/nipt_af`、`af_EAS…af_AFR` 以及 Hudson `F_ST` 都是逐等位/逐群体计数，不经过 `haplotype_row`, 相位改变(等位与缺失状态不变)不改变这些数值。
+NIPT 不参与参考 LD 构建，所以 NIPT 未定相不影响 LD 和 F_ST。
+
+## “phased”也不等于“正确”
+
+即使带 `|`，程序也：
+
+- 不校验 `PS`/phase set, 混用不同 phase set 或区间内 switch 都不会被识别；
+- 缺失补 0、0.80/0.20 阈值仍是实现假设
+
+**参考面板需要“真实且跨位点一致的相位”才能得到正确的 LD/区块/携带者结论；仅仅格式上带 `|` 只是必要条件。**
+
+## 所以
+
+- 参考面板（`--ref-vcf`）必须是可靠定相的 VCF, 最好同一 phase set、同一染色体; 否则只应参考 AC/AN/AF/F_ST, 不要用 tag 集与区块表。
+- NIPT 若未定相: LD/tag 选点不受影响，但应只看 `nipt_ac/an/af`，把 `nipt_carriers`/`nipt_hap_freq` 视为无效，直至重新定相。
+- stderr 出现 `are unphased; their allele order is taken as stored in the VCF` 就说明上述风险已经生效。
+
+
+
+-------
+
+Author: Shujia Huang & Gemini + VS copilot
 Date: 2026-11-28
 
 
@@ -47,6 +99,9 @@ Outputs (all prefixed by -o/--out-prefix):
   .Figure1_LD_FST.pdf         gene, LD heatmap, cross-cohort frequencies
   .Figure2_Concordance.pdf    AF concordance and imputation recovery curves
   .Figure3_FST_Comparison.pdf cross-population FST and variant support
+  .all_haplotype_blocks.tsv   per-block carriers/AF summary (only with --all-blocks)
+  .all_haplotype_tag_variants.tsv merged tag details with a leading block_id
+                              (only with --all-blocks)
 """
 
 import argparse
@@ -55,7 +110,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import pysam
@@ -188,7 +243,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--kgp-panel", type=Path, default=None,
                         help="Optional 1KGP sample/population table with sample and super_pop columns.")
     parser.add_argument("--no-fst-ci", action="store_true",
-                        help="Omit the 95%% jackknife confidence intervals from Figure 3; the "
+                        help="Do not show the 95%% jackknife confidence intervals on plot; the "
                              "intervals are still written to the FST table.")
     parser.add_argument("--region", default=DEFAULT_REGION,
                         help=f"1-based inclusive target region (default: {DEFAULT_REGION}).")
@@ -205,6 +260,12 @@ def parse_args() -> argparse.Namespace:
                         help="Maximum reference-panel allele count for candidate tag variants (default: 45).")
     parser.add_argument("--r2-thresh", type=float, default=0.80,
                         help="Pairwise r2 threshold defining the tag-variant graph edges (default: 0.80).")
+    parser.add_argument("--all-blocks", action="store_true",
+                        help="Additionally export every r2 connected component with at least "
+                             "--min-block-size tag variants (block summary plus merged tag "
+                             "table carrying a block_id column).")
+    parser.add_argument("--min-block-size", type=int, default=10,
+                        help="Minimum number of tag variants kept by --all-blocks (default: 10).")
     parser.add_argument("-o", "--out-prefix", required=True, type=Path,
                         help="Output prefix for the TSV tables and PDF figures.")
 
@@ -217,6 +278,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--r2-thresh must be between 0 and 1")
     if (args.kgp_vcf is None) != (args.kgp_panel is None):
         parser.error("--kgp-vcf and --kgp-panel must be provided together")
+    if args.min_block_size < 2:
+        parser.error("--min-block-size must be >= 2; a single site is not a haplotype")
     return args
 
 
@@ -503,6 +566,21 @@ def connected_components(r2: np.ndarray, threshold: float) -> List[List[int]]:
     return components
 
 
+def select_blocks(components: Sequence[Sequence[int]], infos: Sequence[VariantInfo],
+                  min_block_size: int) -> List[Tuple[str, List[int]]]:
+    """Name every component with >= min_block_size sites Block_01, Block_02, ...
+
+    Components inside one candidate matrix are disjoint, so the same site can never
+    appear in two exported blocks. Ordering is by descending site count with a
+    positional tie-break to keep the block IDs stable across identical runs.
+    """
+    kept = [sorted(component, key=lambda index: (infos[index].pos, infos[index].ref, infos[index].alt))
+            for component in components if len(component) >= min_block_size]
+    
+    kept.sort(key=lambda component: (-len(component), component[0]))
+    return [(f"Block_{index:02d}", component) for index, component in enumerate(kept, start=1)]
+
+
 def largest_connected_component(r2: np.ndarray, infos: Sequence[VariantInfo],
                                 threshold: float) -> np.ndarray:
     """Largest r2 >= threshold connected component (deterministic tie-breaking)."""
@@ -634,7 +712,8 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
 
 def load_nipt_panel(path: Path, chrom: str, start: int, end: int,
                     keep_samples: Optional[List[str]],
-                    tag_keys: Sequence[VariantKey]) -> Tuple[CohortData, np.ndarray, int]:
+                    tag_keys: Sequence[VariantKey],
+                    label: str = "NIPT cohort") -> Tuple[CohortData, np.ndarray, int]:
     """Read the NIPT cohort, subset QC-passing samples and score tag-variant haplotypes."""
     vcf = open_variant_file(path, "NIPT VCF")
     if keep_samples is not None:
@@ -677,10 +756,10 @@ def load_nipt_panel(path: Path, chrom: str, start: int, end: int,
     vcf.close()
 
     cohort = CohortData("NIPT", n_samples, variants, n_unphased)
-    log(f"NIPT cohort: {n_samples:,} samples after subsetting, {len(variants):,} biallelic "
+    log(f"{label}: {n_samples:,} samples after subsetting, {len(variants):,} biallelic "
         f"variants in {contig}:{start}-{end}; {n_tag_found}/{len(tag_keys)} tag variants found.")
     if n_unphased:
-        warn(f"NIPT cohort: {n_unphased:,} tag-variant genotypes are unphased; "
+        warn(f"{label}: {n_unphased:,} tag-variant genotypes are unphased; "
              f"their allele order is taken as stored in the VCF.")
     return cohort, tag_haplotypes, n_tag_found
 
@@ -991,46 +1070,86 @@ def _format_float(value: float, digits: int) -> str:
     return f"{value:.{digits}f}" if value is not None and np.isfinite(value) else "NA"
 
 
+def _tag_table_header(pop_columns: Sequence[str]) -> List[str]:
+    header = ["#chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
+              "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
+    header.extend(f"af_{pop}" for pop in pop_columns)
+    header.append("mean_r2_to_other_tags")
+    header.append("min_r2_to_other_tags")
+    return header
+
+
+def _tag_table_rows(tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray,
+                    nipt_variants: Dict[VariantKey, VariantInfo],
+                    kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
+                    pop_columns: Sequence[str],
+                    vep_consequences: Dict[VariantKey, str]) -> Iterator[List[object]]:
+    """One output row per tag variant; tag_r2 must be the square submatrix of the block."""
+    n_tags = len(tag_infos)
+    for index, info in enumerate(tag_infos):
+        if n_tags > 1:
+            mean_r2 = float((tag_r2[index].sum() - tag_r2[index, index]) / (n_tags - 1))
+            # The graph only guarantees r2 >= threshold between neighbours, so the
+            # weakest pair is the lower bound on how pure the captured block is.
+            min_r2 = float(np.delete(tag_r2[index], index).min())
+        else:
+            mean_r2 = float("nan")
+            min_r2 = float("nan")
+        nipt = nipt_variants.get(info.key)
+        row: List[object] = [info.chrom, info.pos, info.rsid,
+                             vep_consequences.get(info.key, "NA"),
+                             info.ref, info.alt,
+                             info.ac, info.an, _format_float(info.af, 6)]
+        if nipt is None:
+            row.extend(["NA", "NA", "NA"])
+        else:
+            row.extend([nipt.ac, nipt.an, _format_float(nipt.af, 6)])
+        for pop in pop_columns:
+            pair = kgp_counts.get(pop, {}).get(info.key)
+            row.append(_format_float(pair[0] / pair[1], 6)
+                       if pair is not None and pair[1] > 0 else "NA")
+        row.append(_format_float(mean_r2, 4))
+        row.append(_format_float(min_r2, 4))
+        yield row
+
+
 def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray,
                     nipt_variants: Dict[VariantKey, VariantInfo],
                     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
                     pop_columns: Sequence[str],
                     vep_consequences: Dict[VariantKey, str]) -> None:
-    n_tags = len(tag_infos)
     with open(path, "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        header = ["#chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
-                  "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
-        header.extend(f"af_{pop}" for pop in pop_columns)
-        header.append("mean_r2_to_other_tags")
-        header.append("min_r2_to_other_tags")
-        writer.writerow(header)
+        writer.writerow(_tag_table_header(pop_columns))
+        writer.writerows(_tag_table_rows(tag_infos, tag_r2, nipt_variants, kgp_counts,
+                                         pop_columns, vep_consequences))
 
-        for index, info in enumerate(tag_infos):
-            if n_tags > 1:
-                mean_r2 = float((tag_r2[index].sum() - tag_r2[index, index]) / (n_tags - 1))
-                # The graph only guarantees r2 >= threshold between neighbours, so the
-                # weakest pair is the lower bound on how pure the captured block is.
-                min_r2 = float(np.delete(tag_r2[index], index).min())
-            else:
-                mean_r2 = float("nan")
-                min_r2 = float("nan")
-            nipt = nipt_variants.get(info.key)
-            row: List[object] = [info.chrom, info.pos, info.rsid,
-                                 vep_consequences.get(info.key, "NA"),
-                                 info.ref, info.alt,
-                                 info.ac, info.an, _format_float(info.af, 6)]
-            if nipt is None:
-                row.extend(["NA", "NA", "NA"])
-            else:
-                row.extend([nipt.ac, nipt.an, _format_float(nipt.af, 6)])
-            for pop in pop_columns:
-                pair = kgp_counts.get(pop, {}).get(info.key)
-                row.append(_format_float(pair[0] / pair[1], 6)
-                           if pair is not None and pair[1] > 0 else "NA")
-            row.append(_format_float(mean_r2, 4))
-            row.append(_format_float(min_r2, 4))
-            writer.writerow(row)
+
+def write_block_tag_table(path: Path,
+                          blocks: Sequence[Tuple[str, Sequence[VariantInfo], np.ndarray]],
+                          nipt_variants: Dict[VariantKey, VariantInfo],
+                          kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
+                          pop_columns: Sequence[str],
+                          vep_consequences: Dict[VariantKey, str]) -> None:
+    """Merged tag table: the --haplotype_tag_variants.tsv format plus a leading block_id."""
+    with open(path, "w", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(["block_id"] + _tag_table_header(pop_columns))
+        for block_id, tag_infos, tag_r2 in blocks:
+            for row in _tag_table_rows(tag_infos, tag_r2, nipt_variants, kgp_counts,
+                                       pop_columns, vep_consequences):
+                writer.writerow([block_id] + row)
+
+
+def write_block_summary(path: Path, rows: Sequence[Sequence[object]]) -> None:
+    """Per-block carrier counts and mean tag AF for the five 1KGP super-populations."""
+    header = ["block_id", "n_tags", "chrom", "start", "end", "span_bp", "ref_carriers",
+              "ref_hap_freq", "nipt_carriers", "nipt_hap_freq"]
+    header.extend(f"af_{pop}" for pop in SUPER_POP_ORDER)
+    with open(path, "w", newline="") as handle:
+        writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+        writer.writerow(header)
+        writer.writerows(rows)
 
 
 def write_fst_table(path: Path, rows: Sequence[Dict[str, object]]) -> None:
@@ -1804,9 +1923,88 @@ def main() -> None:
     pop_columns = list(SUPER_POP_ORDER)
     pop_columns.extend(pop for pop in pops if pop not in pop_columns)
 
+    # --all-blocks exports every r2 component that is large enough to be scored on
+    # its own; the default single-block path above is left untouched.
+    block_tag_tables: List[Tuple[str, Sequence[VariantInfo], np.ndarray]] = []
+    block_summary_rows: List[List[object]] = []
+    blocks = select_blocks(components, candidate_infos, args.min_block_size) \
+        if args.all_blocks else []
+    if args.all_blocks and not blocks:
+        warn(f"--all-blocks: no r2 component reaches --min-block-size "
+             f"{args.min_block_size}; both all-block tables are written header-only.")
+    if blocks:
+        # One extra NIPT pass over the union of block tags instead of one pass per
+        # block; load_nipt_panel returns rows in the order of the keys it is given.
+        block_keys: List[VariantKey] = []
+        block_key_index: Dict[VariantKey, int] = {}
+        for _, indices in blocks:
+            for index in indices:
+                key = candidate_infos[index].key
+                if key not in block_key_index:
+                    block_key_index[key] = len(block_keys)
+                    block_keys.append(key)
+        _, block_haplotypes, _ = load_nipt_panel(
+            args.nipt_vcf, chrom, region_start, region_end, clean_samples, block_keys,
+            label="NIPT cohort (all blocks)")
+        block_nipt_coverage: List[Tuple[str, int, int]] = []
+        for block_id, indices in blocks:
+            block_infos = [candidate_infos[index] for index in indices]
+            block_hap_ref = candidate_hap[indices]
+            block_r2 = r2[np.ix_(indices, indices)]
+            stats_ref_block = carrier_stats(block_hap_ref)
+            block_hap_nipt = block_haplotypes[[block_key_index[info.key]
+                                              for info in block_infos]]
+            n_found_block = sum(1 for info in block_infos
+                                if info.key in nipt_cohort.variants)
+            block_nipt_coverage.append((block_id, n_found_block, len(block_infos)))
+            stats_nipt_block = carrier_stats(block_hap_nipt) if n_found_block else None
+            block_start = block_infos[0].pos
+            block_end = block_infos[-1].pos
+            row: List[object] = [block_id, len(block_infos), block_infos[0].chrom,
+                                 block_start, block_end, block_end - block_start + 1,
+                                 stats_ref_block.n_carrier_samples,
+                                 _format_float(stats_ref_block.hap_frequency, 6)]
+            if stats_nipt_block is None:
+                row.extend(["NA", "NA"])
+            else:
+                row.extend([stats_nipt_block.n_carrier_samples,
+                            _format_float(stats_nipt_block.hap_frequency, 6)])
+            for pop in SUPER_POP_ORDER:
+                values = []
+                for info in block_infos:
+                    pair = kgp_counts.get(pop, {}).get(info.key)
+                    if pair is not None and pair[1] > 0:
+                        values.append(pair[0] / pair[1])
+                row.append(_format_float(float(np.mean(values)), 6) if values else "NA")
+            block_summary_rows.append(row)
+            block_tag_tables.append((block_id, block_infos, block_r2))
+            log(f"{block_id}: {len(block_infos)} tag variants, "
+                f"{block_infos[0].chrom}:{block_start:,}-{block_end:,} "
+                f"({block_end - block_start + 1:,} bp); reference "
+                f"{stats_ref_block.n_carrier_samples:,} carrier samples.")
+        partial = [(block_id, found, total) for block_id, found, total in block_nipt_coverage
+                   if found < total]
+        if partial:
+            # A block scored on fewer NIPT tags keeps the full-length denominator, so
+            # its carrier frequency silently becomes conservative; say so explicitly.
+            warn("NIPT tag coverage by block: "
+                 + "; ".join(f"{block_id} {found}/{total}"
+                             for block_id, found, total in partial)
+                 + "; absent tag rows contribute a zero dosage, so these NIPT carrier "
+                   "frequencies are conservative (NA when no tag is found).")
+
     write_tag_table(tag_table, tag_infos, tag_r2, nipt_cohort.variants, kgp_counts, pop_columns,
                     vep_consequences)
     write_fst_table(fst_table, fst_rows)
+
+    if args.all_blocks:
+        block_summary_table = Path(f"{out_prefix}.all_haplotype_blocks.tsv")
+        block_tag_table = Path(f"{out_prefix}.all_haplotype_tag_variants.tsv")
+        write_block_summary(block_summary_table, block_summary_rows)
+        write_block_tag_table(block_tag_table, block_tag_tables, nipt_cohort.variants,
+                              kgp_counts, pop_columns, vep_consequences)
+        log(f"Wrote {block_summary_table} ({len(block_summary_rows)} block(s))")
+        log(f"Wrote {block_tag_table}")
 
     tag_af_by_pop: Dict[str, List[Optional[float]]] = {}
     for pop in pops:
