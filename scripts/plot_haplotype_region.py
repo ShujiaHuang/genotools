@@ -15,7 +15,8 @@ statistic:
 
 A --fst-tsv written with --all-blocks carries a block_id column and one tag-set
 row per block; panel c and Figure 3 use the plotted block's rows only, while the
-region_all rows stay region-wide and are shared by every block.
+region_all rows stay region-wide (their block_id reads All) and are shared by
+every block.
 
 Only panel b needs the reference panel, and it is read with a single indexed
 vcf.fetch() over the block span, so the cost does not grow with the rest of the
@@ -477,7 +478,8 @@ def load_fst_table(path: Path) -> List[Dict[str, object]]:
     """Read .fst_summary.tsv into typed rows; NA cells become NaN.
 
     ``block_id`` is optional: only a table written with --all-blocks carries it,
-    and a legacy table describes one captured block without saying which.
+    and a legacy table describes one captured block without saying which. The
+    region_all rows carry the reserved value ``All`` rather than a block name.
     """
     if not path.exists():
         sys.exit(f"[ERROR] --fst-tsv does not exist: {path}")
@@ -528,10 +530,10 @@ def select_fst_rows(rows: Sequence[Dict[str, object]], block_id: Optional[str],
 
     With --all-blocks the table holds one haplotype_tag_variants row per block and
     population, so only the plotted block's rows may feed panel c and Figure 3;
-    mixing them would let the last row win silently. region_all rows are
-    region-wide and never filtered. A legacy table without block_id describes the
-    run's single captured block, which is the plotted block only when the tag
-    table has one block too.
+    mixing them would let the last row win silently. region_all rows carry the
+    reserved block_id ``All``, belong to no block and are never filtered. A legacy
+    table without block_id describes the run's single captured block, which is the
+    plotted block only when the tag table has one block too.
     """
     tag_rows = [row for row in rows if row["variant_set"] == "haplotype_tag_variants"]
     region_rows = [row for row in rows if row["variant_set"] == "region_all"]

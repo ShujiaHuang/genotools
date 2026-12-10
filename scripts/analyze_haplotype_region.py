@@ -97,7 +97,7 @@ Outputs (all prefixed by -o/--out-prefix):
   .haplotype_tag_variants.tsv tag-variant coordinates, reference/NIPT/1KGP AF and mean r2
   .fst_summary.tsv            FST for the tag set and the region-wide union; with
                               --all-blocks it gains a leading block_id and one tag-set
-                              row per block (region_all rows stay block_id-less)
+                              row per block (region_all rows are labelled All)
   .Figure1_LD_FST.pdf         gene, LD heatmap, cross-cohort frequencies
   .Figure2_Concordance.pdf    AF concordance and imputation recovery curves
   .Figure3_FST_Comparison.pdf cross-population FST and variant support
@@ -131,6 +131,9 @@ except ImportError as exc:  # pragma: no cover - depends on the runtime image
 DEFAULT_REGION = "chr10:87863625-87971930"
 
 SUPER_POP_ORDER = ("EAS", "SAS", "EUR", "AMR", "AFR")
+# Reserved block_id for rows that belong to no exported block: the region-wide
+# union, and the captured tag set when no r2 component reaches --min-block-size.
+ALL_BLOCK_ID = "All"
 CORE_DOSAGE = 0.80
 PARTIAL_DOSAGE = 0.20
 RECOVERY_BINS = ((1, 1, "1"), (2, 5, "2-5"), (6, 15, "6-15"),
@@ -1156,7 +1159,7 @@ def write_block_summary(path: Path, rows: Sequence[Sequence[object]]) -> None:
 
 def _fst_row(block_id: str, variant_set: str, result: FstResult, pop: str,
              n_ref: int, n_kgp: int) -> Dict[str, object]:
-    """One fst_summary.tsv record; block_id stays empty for region-wide rows."""
+    """One fst_summary.tsv record; region-wide rows carry ALL_BLOCK_ID."""
     return {
         "block_id": block_id,
         "comparison": f"REF_vs_{pop}",
@@ -1179,7 +1182,7 @@ def write_fst_table(path: Path, rows: Sequence[Dict[str, object]],
     The default single-block schema stays byte-identical. With --all-blocks the
     table carries one haplotype_tag_variants row per block and population so a
     downstream plot can pick its block; region_all rows are region-wide and are
-    written with an empty block_id rather than being duplicated per block.
+    written once with ALL_BLOCK_ID rather than being duplicated per block.
     """
     fieldnames = (["block_id"] if include_block_id else []) + [
         "comparison", "variant_set", "n_variants_total", "n_variants_used",
@@ -1946,9 +1949,13 @@ def main() -> None:
                                          pop, ref_cohort.n_samples, kgp_samples[pop]))
                 block_fst_values.setdefault(block_id, []).append((pop, result.fst))
             if not captured_block_id:
-                fst_rows.append(_fst_row("", "haplotype_tag_variants", tag_result, pop,
-                                         ref_cohort.n_samples, kgp_samples[pop]))
-            fst_rows.append(_fst_row("", "region_all", region_result, pop,
+                # No component reaches --min-block-size, so the captured set is not an
+                # exported block; it is still the tag set this run scored and is
+                # labelled with the reserved All ID instead of an empty cell.
+                fst_rows.append(_fst_row(ALL_BLOCK_ID, "haplotype_tag_variants",
+                                         tag_result, pop, ref_cohort.n_samples,
+                                         kgp_samples[pop]))
+            fst_rows.append(_fst_row(ALL_BLOCK_ID, "region_all", region_result, pop,
                                      ref_cohort.n_samples, kgp_samples[pop]))
             log(f"Hudson FST REF vs {pop}: tag set {tag_result.fst:.4f} "
                 f"[{tag_result.ci_low:.4f}, {tag_result.ci_high:.4f}] "
@@ -1962,10 +1969,11 @@ def main() -> None:
             log(f"F_ST {block_id} ({n_sites:,} site(s)): "
                 + ", ".join(f"{pop} {fst:.4f}" for pop, fst in values))
 
-        # Figure 3 keeps showing the captured block (the set Figure 1 scores); the
-        # other blocks' rows are only exported in fst_summary.tsv.
+        # Figure 3 keeps showing the captured block (the set Figure 1 scores) plus the
+        # region-wide rows; the other blocks' rows are only exported in fst_summary.tsv.
         figure3_rows = [row for row in fst_rows
-                        if not row["block_id"] or row["block_id"] == captured_block_id]
+                        if row["variant_set"] == "region_all"
+                        or row["block_id"] == (captured_block_id or ALL_BLOCK_ID)]
         plot_fst_comparison(fst_figure, pops, figure3_rows, kgp_samples,
                             ref_cohort.n_samples, show_ci=not args.no_fst_ci)
     else:
