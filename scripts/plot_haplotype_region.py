@@ -353,6 +353,7 @@ def build_tag_variants(table: TagTable,
 def open_variant_file(path: Path) -> pysam.VariantFile:
     if not path.exists():
         sys.exit(f"[ERROR] --ref-vcf does not exist: {path}")
+
     try:
         return pysam.VariantFile(str(path))
     except (ValueError, OSError) as exc:
@@ -384,6 +385,7 @@ def is_biallelic(rec: pysam.VariantRecord) -> bool:
     alts = rec.alts
     if alts is None or len(alts) != 1:
         return False
+
     alt = alts[0]
     return bool(alt) and alt not in (".", "*") and not alt.startswith("<")
 
@@ -406,6 +408,7 @@ def haplotype_row(rec: pysam.VariantRecord, n_samples: int) -> Tuple[np.ndarray,
             row[2 * index] = 1
         if len(gt) > 1 and gt[1] is not None and gt[1] > 0:
             row[2 * index + 1] = 1
+
     return row, n_unphased
 
 
@@ -414,6 +417,7 @@ def pairwise_r2(haplotypes: np.ndarray) -> np.ndarray:
     n_variants = haplotypes.shape[0]
     if n_variants == 0:
         return np.zeros((0, 0), dtype=np.float64)
+
     centered = haplotypes.astype(np.float64)
     centered -= centered.mean(axis=1, keepdims=True)
     norms = np.sqrt(np.einsum("ij,ij->i", centered, centered))
@@ -1186,9 +1190,11 @@ def main() -> None:
             warn(f"{n_unphased:,} tag-variant genotypes are unphased; their allele order "
                  f"is taken as stored in the VCF, so the LD panel inherits that ordering "
                  f"and only phased input gives a meaningful r².")
+
         if n_found == 0:
             r2 = None
             blank_reason = "No tag variant of this block was found in --ref-vcf"
+
         else:
             # Cross-check the panel against the table it is meant to illustrate:
             # the same genotypes must reproduce the table's mean_r2_to_other_tags.
@@ -1222,9 +1228,11 @@ def main() -> None:
         pop = _row_population(row)
         if pop not in fst_pops:
             fst_pops.append(pop)
+
         pop_samples[pop] = int(row["n_kgp_samples"])
         if n_ref_from_fst is None or int(row["n_ref_samples"]) > n_ref_from_fst:
             n_ref_from_fst = int(row["n_ref_samples"])
+
     for row in tag_fst_rows:
         fst_tag[_row_population(row)] = float(row["fst"])
 
@@ -1239,6 +1247,7 @@ def main() -> None:
                            for _, row in block_rows]) if "ref_an" in table.index else None
     if n_ref is None:
         n_ref = n_ref_from_fst
+
     n_nipt = _sample_count([_to_int(row[table.index["nipt_an"]], "nipt_an")
                             for _, row in block_rows]) if "nipt_an" in table.index else None
 

@@ -85,8 +85,8 @@ REGION_RE = re.compile(r"^([^:\s]+)(?::([\d,]+)(?:-([\d,]+))?)?$")
 # full-window axis; the figures therefore show both views.
 PLOT_FLANK_BP = 1_000_000
 
-# Publication style shared by both figure builders, mirroring plot_figure1 in
-# analyze_haplotype_region.py: 7-pt body text, 0.8-pt rules, TrueType (42) embedding
+# Publication style shared by both figure builders, mirroring plot_block_overview
+# in plot_haplotype_region.py: 7-pt body text, 0.8-pt rules, TrueType (42) embedding
 # and 300-dpi output. Applied through rcParams so every panel keeps the same sizes.
 PUBLICATION_STYLE = {
     "font.family": "DejaVu Sans",

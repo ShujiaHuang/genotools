@@ -46,7 +46,7 @@ python3 plot_nipt_concordance.py \
     --clean-nipt-samples clean_nipt_samples.txt \
     --region chr10:87863625-87971930 \
     --tag-tsv haplotype_region.haplotype_tag_variants.tsv \
-    --ref-label BIGCS \
+    --ref-label "BIGCS reference panel" \
     -o plots/nipt.concordance.pdf
 """
 
@@ -163,9 +163,11 @@ def resolve_contig(header: pysam.VariantHeader, chrom: str, source: Path) -> str
     for contig in declared:
         if contig.lower() == chrom.lower():
             return contig
+
     if not declared:
         warn(f"{source}: no ##contig lines; matching record CHROM against '{chrom}'.")
         return chrom
+
     visible = ", ".join(declared[:5]) + (" ..." if len(declared) > 5 else "")
     sys.exit(f"[ERROR] {source}: contig '{chrom}' is not present in the VCF header "
              f"(declared: {visible}). Use the same contig name as --region.")
@@ -176,6 +178,7 @@ def is_biallelic(rec: pysam.VariantRecord) -> bool:
     alts = rec.alts
     if alts is None or len(alts) != 1:
         return False
+
     alt = alts[0]
     return bool(alt) and alt not in (".", "*") and not alt.startswith("<")
 
@@ -220,8 +223,10 @@ def region_records(vcf: pysam.VariantFile, contig: str, start: int, end: int, so
 def _first_number(value) -> float:
     if value is None:
         return 0.0
+
     if isinstance(value, (tuple, list)):
         return float(value[0]) if value else 0.0
+
     return float(value)
 
 
@@ -233,12 +238,13 @@ def gt_ac_an(rec: pysam.VariantRecord) -> Tuple[int, int]:
         gt = sample.get("GT")
         if gt is None:
             continue
+
         for allele in gt:
-            if allele is None:
-                continue
+            if allele is None: continue
             an += 1
             if allele > 0:
                 ac += 1
+
     return ac, an
 
 
@@ -251,6 +257,7 @@ def variant_counts(rec: pysam.VariantRecord) -> Tuple[int, int, float]:
         if an > 0 and af == 0.0 and ac > 0:
             af = ac / an
         return ac, an, af
+
     ac, an = gt_ac_an(rec)
     af = ac / an if an > 0 else 0.0
     return ac, an, af
@@ -260,6 +267,7 @@ def load_sample_list(path: Path) -> List[str]:
     """Read a one-ID-per-line sample list, dropping blanks, comments and repeats."""
     if not path.exists():
         sys.exit(f"[ERROR] --clean-nipt-samples does not exist: {path}")
+
     samples: List[str] = []
     seen = set()
     with open(path) as handle:
@@ -270,8 +278,10 @@ def load_sample_list(path: Path) -> List[str]:
             if sample not in seen:
                 seen.add(sample)
                 samples.append(sample)
+
     if not samples:
         sys.exit(f"[ERROR] No sample IDs found in {path}")
+
     return samples
 
 
@@ -305,28 +315,33 @@ def load_region_variants(path: Path, chrom: str, start: int, end: int, label: st
             vcf.close()
             sys.exit(f"[ERROR] None of the --clean-nipt-samples IDs exist in {option}.")
         vcf.subset_samples(keep)
+
     n_samples = len(vcf.header.samples)
     if n_samples == 0:
         vcf.close()
         sys.exit(f"[ERROR] {option} must contain samples: AC/AN are recounted from GT.")
-    contig = resolve_contig(vcf.header, chrom, path)
 
+    contig = resolve_contig(vcf.header, chrom, path)
     variants: Dict[VariantKey, RegionVariant] = {}
     for rec in region_records(vcf, contig, start, end, path):
         if not is_biallelic(rec):
             continue
+
         key = make_key(rec)
         if key in variants:
             continue
+
         ac, an, af = variant_counts(rec)
         if an == 0:
             continue
+
         variants[key] = RegionVariant(key=key, chrom=rec.chrom, pos=rec.pos,
                                       ref=rec.ref.upper(), alt=rec.alts[0].upper(),
                                       ac=ac, an=an, af=af)
     vcf.close()
     log(f"{label}: {n_samples:,} samples, {len(variants):,} biallelic variants in "
         f"{contig}:{start:,}-{end:,}.")
+
     return variants, n_samples
 
 
@@ -334,6 +349,7 @@ def read_tag_keys(path: Path) -> List[VariantKey]:
     """Read (chrom, pos, ref, alt) keys from a tag table, keeping first order."""
     if not path.exists():
         sys.exit(f"[ERROR] --tag-tsv does not exist: {path}")
+
     keys: List[VariantKey] = []
     seen = set()
     with open(path, newline="") as handle:
@@ -342,8 +358,8 @@ def read_tag_keys(path: Path) -> List[VariantKey]:
         header = ["chrom" if name.lstrip("#") == "chrom" else name for name in header]
         missing = [name for name in TAG_COLUMNS if name not in header]
         if missing:
-            sys.exit(f"[ERROR] {path}: --tag-tsv is missing column(s) "
-                     f"{', '.join(missing)}")
+            sys.exit(f"[ERROR] {path}: --tag-tsv is missing column(s) {', '.join(missing)}")
+
         reader.fieldnames = header
         for line_number, row in enumerate(reader, start=2):
             chrom = (row.get("chrom") or "").strip()
@@ -353,14 +369,15 @@ def read_tag_keys(path: Path) -> List[VariantKey]:
             try:
                 pos = int(pos_text)
             except ValueError:
-                sys.exit(f"[ERROR] {path}:{line_number}: pos is not an integer: "
-                         f"'{pos_text}'")
+                sys.exit(f"[ERROR] {path}:{line_number}: pos is not an integer: '{pos_text}'")
+
             key = (chrom.lower(), pos, ref, alt)
             if key not in seen:
                 seen.add(key)
                 keys.append(key)
     if not keys:
         sys.exit(f"[ERROR] No tag variants parsed from {path}")
+
     return keys
 
 
@@ -404,22 +421,24 @@ def concordance(ref_variants: Dict[VariantKey, RegionVariant],
     if tag_keys is not None:
         tag_set = set(tag_keys)
         tag_mask = np.asarray([key in tag_set for key in shared], dtype=bool)
+
     r2 = _pearson_r2(np.log10(ref_af), np.log10(nipt_af)) if shared else float("nan")
 
     bins: List[RecoveryBin] = []
     keys = list(ref_variants)
     ref_ac = np.asarray([ref_variants[key].ac for key in keys], dtype=np.int64)
     ref_an = np.asarray([ref_variants[key].an for key in keys], dtype=np.int64)
+
     # Guard against AC > AN in malformed input so no site falls outside all bins.
     minor_ac = np.maximum(np.minimum(ref_ac, ref_an - ref_ac), 0)
-    detected = np.asarray([key in nipt_variants and nipt_variants[key].ac > 0
-                           for key in keys], dtype=bool)
+    detected = np.asarray([key in nipt_variants and nipt_variants[key].ac > 0 for key in keys], dtype=bool)
+
     for low, high, label in RECOVERY_BINS:
         mask = minor_ac >= low
         if high is not None:
             mask &= minor_ac <= high
-        bins.append(RecoveryBin(label=label, hits=int(detected[mask].sum()),
-                                total=int(mask.sum())))
+        bins.append(RecoveryBin(label=label, hits=int(detected[mask].sum()), total=int(mask.sum())))
+
     return Concordance(ref_af=ref_af, nipt_af=nipt_af, tag_mask=tag_mask, r2=r2, bins=bins)
 
 
@@ -427,6 +446,7 @@ def _pearson_r2(x: np.ndarray, y: np.ndarray) -> float:
     """Coefficient of determination of a two-variable scatter."""
     if x.size < 2:
         return float("nan")
+
     correlation = float(np.corrcoef(x, y)[0, 1])
     return correlation * correlation
 
@@ -435,6 +455,7 @@ def _label_left_edge(ax, renderer):
     """Left edge (display units) of the y-axis label, or None when it has none."""
     if not ax.get_ylabel():
         return None
+
     return float(ax.yaxis.label.get_window_extent(renderer).x0)
 
 
@@ -510,9 +531,11 @@ def plot_concordance(path: Path, summary: Concordance, ref_label: str,
     positions = np.arange(len(summary.bins))
     bars = ax_b.bar(positions, np.asarray([b.rate for b in summary.bins]) * 100.0,
                     color=COLOUR_PASS, edgecolor="white", linewidth=0.7, zorder=2)
+
     for bar, item in zip(bars, summary.bins):
         ax_b.text(bar.get_x() + bar.get_width() / 2.0, bar.get_height() + 1.5,
                   f"{item.hits}/{item.total}", ha="center", va="bottom", fontsize=6.5)
+
     ax_b.set_xticks(positions)
     ax_b.set_xticklabels([item.label for item in summary.bins])
     ax_b.set_xlabel(f"{ref_label} minor allele count (MAC)")
