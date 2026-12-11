@@ -30,13 +30,18 @@ probably not the panel that wrote the table, instead of being drawn silently.
 
 --recomb-map draws the local recombination rate (cM/Mb) on a right-hand twin
 axis of panel a, so a block that sits in a recombination cold spot can be read
-off the same x-axis as its exons and tag variants. The map may carry a header
-naming its columns or be headerless (chr, pos, cM/Mb, cM as deCODE writes it; a
-bare chr, pos, cM map gets its rate from the adjacent-point difference dcM/dMb),
-and .gz files are read without unpacking. The printed mean is length-weighted
-over the plotted interval (trapezoid of the drawn polyline) rather than a plain
-average of the map points, because how densely a map samples an interval has
-nothing to do with the interval being described.
+off the same x-axis as its exons and tag variants. The SHAPEIT5/GLIMPSE2
+*.gmap.gz ('pos chr cM') is read as it is, header or no header, and .gz is not
+unpacked first. A headerless file is read in that layout only: without column
+names Eagle's 'chr pos cM/Mb cM' and plink's 'chr id cM bp' are the same four
+cells, so a numeric marker id would turn a cumulative cM into a rate without a
+word of complaint. Every other map has to name its position and its cM/Mb or cM
+column, which the HapMap, 1KGP, deCODE and Eagle/GLIMPSE2 exports do; a
+cumulative-cM column gets its rate from the adjacent-point difference dcM/dMb.
+The printed mean is length-weighted over the
+plotted interval (trapezoid of the drawn polyline) rather than a plain average
+of the map points, because how densely a map samples an interval has nothing to
+do with the interval being described.
 
 The visual language is copied from analyze_haplotype_region.py: Paul Tol's
 colour-blind-safe blue/red/green palette, 8-pt bold lowercase panel letters
@@ -65,7 +70,7 @@ python3 plot_haplotype_region.py \
     --ref-vcf bigcsII.Combine.chr1-22X.all_parents.HighQual.vcf.gz \
     --region chr10:87863625-87971930 \
     --gene-model pten_locus_exons.bed \
-    --recomb-map 1kgp.chr10.genetic_map.txt.gz \
+    --recomb-map chr10.b38.gmap.gz \
     --cmap YlOrRd \
     --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
     -o plots/Block_02_custom
@@ -195,10 +200,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gene-model", type=Path, default=None,
                         help="Exon BED (0-based half-open) drawn in panel a.")
     parser.add_argument("--recomb-map", type=Path, default=None,
-                        help="Tab-separated genetic map (HapMap / 1KGP / deCODE; .gz "
-                             "is read directly) drawn as a cM/Mb track on a right-hand "
-                             "axis of panel a. A headerless 3-column chr/pos/cM map "
-                             "gets its rate from dcM/dMb.")
+                        help="Genetic map drawn as a cM/Mb track on a right-hand "
+                             "axis of panel a. A SHAPEIT5/GLIMPSE2 'pos chr cM' gmap "
+                             "is read with or without a header; any other map must "
+                             "have a header naming its position and its cM/Mb or cM "
+                             "column. .gz is read directly; a cM-only map is turned "
+                             "into dcM/dMb.")
     parser.add_argument("--recomb-ymax", type=float, default=None,
                         help="Fixed upper limit of the recombination axis, e.g. 10 to "
                              "keep low-recombination cold spots visible. Default: 1.15 x "
@@ -541,35 +548,78 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
     return exons
 
 
-# Column names accepted in a genetic-map header. HapMap/1KGP maps are usually
-# headerless, deCODE ships 'Chromosome Position cM/Mb cM', and Ensembl exports
-# write 'Chromosome Position (bp) Rate (cM/Mb) Genetic Map (cM)'.
+# Column names accepted in a genetic-map header. Only the maps that do name their
+# columns need them: SHAPEIT5/GLIMPSE2 'pos chr cM', Eagle/1KGP
+# 'chr pos rate(cM/Mb) map(cM)', deCODE 'Chromosome Position cM/Mb cM', and
+# GLIMPSE2's own export '# position COMBINED_rate(cM/Mb) Genetic_Map(cM)', which
+# carries no contig at all (the chromosome then lives in the file name).
+CHROM_COLUMNS = ("chr", "chrom", "chromosome", "chromo", "chr_name", "chrom_name")
 POSITION_COLUMNS = ("pos", "position", "bp", "position_(bp)", "position_bp",
                     "physical_position", "physical_pos")
 RATE_COLUMNS = ("rate", "rate_(cm/mb)", "rate(cm/mb)", "recomb_rate",
-                "recombination_rate", "cm/mb", "cmmb")
+                "recombination_rate", "combined_rate", "combined_rate_(cm/mb)",
+                "combined_rate(cm/mb)", "cm/mb", "cmmb")
 MAP_COLUMNS = ("map", "map_(cm)", "map(cm)", "cm", "cmo", "genetic_map",
                "genetic_map_(cm)", "genetic_map(cm)")
 
 
-def _normalise_column(name: str) -> str:
+@dataclass
+class RecombLayout:
+    """How one genetic-map file is laid out, resolved from its header or row 1."""
+
+    mode: str                       # "rate": cM/Mb given; "derive": from cM
+    pos_index: int
+    rate_index: Optional[int]
+    map_index: Optional[int]
+    chrom_index: Optional[int]      # None: no contig column, the file holds one contig
+
+
+@dataclass
+class RecombScan:
+    """Those rows of one contig that parsed, and what the scan had to reject."""
+
+    positions: List[float]
+    values: List[float]             # cM/Mb when the layout is "rate", cM otherwise
+    layout: Optional[RecombLayout] = None
+    matched: Optional[str] = None   # the contig cell as the file spells it
+    skipped: int = 0
+    first_skipped: Optional[str] = None
+
+
+def _is_number(text: str) -> bool:
+    try:
+        float(text.replace(",", ""))
+    except ValueError:
+        return False
+    return True
+
+
+def _normalise_map_column(name: str) -> str:
     """Lower-case a header cell and drop the '#' and spacing a map may carry."""
     return name.strip().lstrip("#").strip().lower().replace(" ", "_")
 
 
-def _find_column(names: Sequence[str], candidates: Sequence[str]) -> Optional[int]:
-    return next((order for order, name in enumerate(names) if name in candidates), None)
+def _find_column(names: Sequence[str], candidates: Sequence[str],
+                 substring: Optional[str] = None) -> Optional[int]:
+    """Exact column name first, then a looser 'any name containing' pass."""
+    for order, name in enumerate(names):
+        if name in candidates:
+            return order
+    if substring is not None:
+        for order, name in enumerate(names):
+            if substring in name:
+                return order
+    return None
 
 
 def _looks_like_header(fields: Sequence[str]) -> bool:
-    """A genetic-map header is the line whose second cell is not a number."""
-    if len(fields) < 2:
-        return False
-    try:
-        float(fields[1].replace(",", ""))
-    except ValueError:
-        return True
-    return False
+    """A genetic-map header is a row whose cells are column names.
+
+    'The second cell is not a number' would look simpler but would misread every
+    plink '.map', whose second column is a marker id, as a header line.
+    """
+    known = CHROM_COLUMNS + POSITION_COLUMNS + RATE_COLUMNS + MAP_COLUMNS
+    return any(_normalise_map_column(cell) in known for cell in fields)
 
 
 def _instant_rates(positions: np.ndarray, cumulative: np.ndarray) -> np.ndarray:
@@ -584,15 +634,137 @@ def _instant_rates(positions: np.ndarray, cumulative: np.ndarray) -> np.ndarray:
     return np.gradient(cumulative, positions) * 1e6
 
 
+def _header_layout(path: Path, fields: Sequence[str]) -> RecombLayout:
+    """Resolve a map that names its columns."""
+    names = [_normalise_map_column(name) for name in fields]
+    position = _find_column(names, POSITION_COLUMNS)
+    rate = _find_column(names, RATE_COLUMNS, substring="rate")
+    map_column = _find_column(names, MAP_COLUMNS)
+    if rate is not None:
+        mode = "rate"
+    elif map_column is not None:
+        mode = "derive"
+    else:
+        sys.exit(f"[ERROR] {path}: the header names neither a cM/Mb nor a cM column "
+                 f"(found: {', '.join(names)}).")
+    return RecombLayout(mode=mode,
+                        pos_index=1 if position is None else position,
+                        rate_index=rate, map_index=map_column,
+                        chrom_index=_find_column(names, CHROM_COLUMNS))
+
+
+def _headerless_layout(fields: Sequence[str]) -> Optional[RecombLayout]:
+    """Resolve a headerless map: only the SHAPEIT5/GLIMPSE2 'pos chr cM' one.
+
+    Without column names Eagle's 'chr pos cM/Mb cM' and plink's 'chr id cM bp'
+    are the same four cells, and a numeric marker id makes the two rows identical
+    -- so a plink map would have its cumulative cM read as cM/Mb without a word
+    of complaint. That cannot be settled from the row itself, so nothing but the
+    gmap layout is guessed at: every other map has to name its columns. A leading
+    number above 1000 can only be a coordinate, which is what identifies this
+    layout; the first cell decides rather than the second, because the contig
+    beside it may itself be a number ('10').
+    """
+    if len(fields) < 3 or not _is_number(fields[0]):
+        return None
+    if float(fields[0].replace(",", "")) < 1000:
+        return None
+    return RecombLayout(mode="derive", pos_index=0, rate_index=None,
+                        map_index=2, chrom_index=1)
+
+
+def _filename_contig(path: Path) -> Optional[str]:
+    """Best-effort contig from a name like 'chr10.b38.gmap.gz'."""
+    match = re.match(r"^(?:chr)?([0-9]{1,2}|X|Y|MT|M)\b", path.name, flags=re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _scan_map(path: Path, chrom: str, strict: bool) -> RecombScan:
+    """Collect one contig's rows; strict=False also accepts '10' for 'chr10'.
+
+    The layout is settled on the first usable line and then reused, so a stray
+    comment cannot change it halfway down. Rows that do not parse are counted
+    here and reported once by the caller, so that the two-pass contig scan does
+    not report the same file twice.
+    """
+    scan = RecombScan(positions=[], values=[])
+
+    def contig_matches(cell: str) -> bool:
+        name = cell.strip().lower()
+        target = chrom.lower()
+        if name == target:
+            return True
+        return not strict and name.removeprefix("chr") == target.removeprefix("chr")
+
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt") as handle:
+        for raw in handle:
+            body = raw.strip().lstrip("#").strip()
+            if not body or body.split(None, 1)[0].lower() in ("track", "browser"):
+                continue
+            fields = body.split("\t") if "\t" in body else body.split()
+            if scan.layout is None and _looks_like_header(fields):
+                scan.layout = _header_layout(path, fields)
+                continue
+            if scan.layout is None:
+                scan.layout = _headerless_layout(fields)
+                if scan.layout is None:
+                    sys.exit(
+                        f"[ERROR] {path}: without a header only the SHAPEIT5/"
+                        f"GLIMPSE2 'pos chr cM' layout is read, and this file starts "
+                        f"with '{body[:60]}'. Add a header naming the position and "
+                        f"the cM/Mb or cM column, or convert the file to "
+                        f"'pos chr cM' (e.g. awk '{{print $4, $1, $3}}' plink.map).")
+            if scan.layout.chrom_index is not None:
+                cell = (fields[scan.layout.chrom_index]
+                        if scan.layout.chrom_index < len(fields) else "")
+                if not contig_matches(cell):
+                    continue
+                scan.matched = scan.matched or cell.strip()
+            index = (scan.layout.rate_index if scan.layout.mode == "rate"
+                     else scan.layout.map_index)
+            try:
+                position = float(fields[scan.layout.pos_index].replace(",", ""))
+                value = float(fields[index].replace(",", ""))
+            except (IndexError, TypeError, ValueError):
+                scan.skipped += 1
+                if scan.first_skipped is None:
+                    scan.first_skipped = body[:60]
+                continue
+            scan.positions.append(position)
+            scan.values.append(value)
+    return scan
+
+
 def load_recomb_map(path: Path, chrom: str, start: int,
                     end: int) -> Tuple[np.ndarray, np.ndarray]:
     """Read the local recombination rate around one interval, in cM/Mb.
 
-    Three layouts are understood: a header naming the columns (chr / pos /
-    cM/Mb / cM in any order), a headerless 4-column map (chr, pos, cM/Mb, cM as
-    deCODE writes it) and a headerless 3-column map (chr, pos, cM) whose rate is
-    derived from dcM/dMb. Rows on other contigs are ignored, following the same
-    case-insensitive, prefix-preserving contig rule as the tag table.
+    The SHAPEIT5/GLIMPSE2 *.gmap.gz layout is read as it is, header or no header:
+
+      pos chr cM                     SHAPEIT5/GLIMPSE2 *.gmap.gz; the rate is
+                                     derived from the cumulative cM column
+
+    Any other map has to name its columns, because a headerless one cannot be
+    classified safely: 'chr pos cM/Mb cM' and plink's 'chr id cM bp' are both
+    four cells, and a numeric marker id makes the rows identical, so the
+    cumulative cM would be drawn as a rate. A named map is read like this:
+
+      <named columns>                the header names the position and either a
+                                     cM/Mb or a cM column (HapMap, 1KGP, deCODE,
+                                     Eagle and GLIMPSE2's own export all do)
+
+    A headerless map is recognised by its first data row: a first cell above 1000
+    can only be a coordinate, which is what marks 'pos chr cM'; nothing else is
+    accepted without a header. A map whose header declares no contig column
+    (GLIMPSE2's own export) is taken to hold one chromosome, and its file name is
+    cross-checked.
+
+    Rows on other contigs are ignored, following the same case-insensitive,
+    prefix-preserving contig rule as the tag table. When no row matches exactly,
+    the scan is repeated once with the 'chr' prefix dropped on both sides, since
+    the maps spell '10' what UCSC spells 'chr10'; that fallback is reported
+    instead of being applied silently.
 
     Only points inside [start, end] plus one neighbour on each side are kept, so
     the polyline still meets both edges of the panel instead of stopping short
@@ -604,74 +776,42 @@ def load_recomb_map(path: Path, chrom: str, start: int,
     if not path.exists():
         sys.exit(f"[ERROR] --recomb-map does not exist: {path}")
 
-    positions: List[float] = []
-    values: List[float] = []  # cM/Mb when mode is "rate", cumulative cM otherwise
-    pos_index, rate_index, map_index = 1, None, None
-    mode: Optional[str] = None
-    skipped = 0
+    scan = _scan_map(path, chrom, strict=True)
+    if not scan.positions and scan.layout is not None and scan.layout.chrom_index is not None:
+        fallback = _scan_map(path, chrom, strict=False)
+        if fallback.positions:
+            log(f"{path}: contig '{chrom}' matched the map's '{fallback.matched}' only "
+                f"after dropping the 'chr' prefix; the file and --region use "
+                f"different naming conventions.")
+            scan = fallback
 
-    opener = gzip.open if path.suffix.lower() == ".gz" else open
-    with opener(path, "rt") as handle:
-        for line_number, raw in enumerate(handle, start=1):
-            body = raw.strip().lstrip("#").strip()
-            if not body or body.split(None, 1)[0].lower() in ("track", "browser"):
-                continue
-            fields = body.split("\t") if "\t" in body else body.split()
-            if mode is None and _looks_like_header(fields):
-                names = [_normalise_column(name) for name in fields]
-                found = _find_column(names, POSITION_COLUMNS)
-                pos_index = 1 if found is None else found
-                rate_index = _find_column(names, RATE_COLUMNS)
-                map_index = _find_column(names, MAP_COLUMNS)
-                if rate_index is not None:
-                    mode = "rate"
-                elif map_index is not None:
-                    mode = "derive"
-                else:
-                    sys.exit(f"[ERROR] {path}: the header names neither a cM/Mb nor a "
-                             f"cM column (found: {', '.join(names)}).")
-                continue
-            if len(fields) < 3:
-                skipped += 1
-                if skipped <= 5:
-                    warn(f"{path}:{line_number}: expected 3 or 4 genetic-map columns; "
-                         f"skipped.")
-                continue
-            if fields[0].lower() != chrom.lower():
-                continue
-            if mode is None:
-                # Headerless: a fourth column means the rate is given outright.
-                mode = "rate" if len(fields) >= 4 else "derive"
-                rate_index = 2 if mode == "rate" else None
-                map_index = None if mode == "rate" else 2
-            index = rate_index if mode == "rate" else map_index
-            try:
-                position = float(fields[pos_index].replace(",", ""))
-                value = float(fields[index].replace(",", ""))
-            except (IndexError, TypeError, ValueError):
-                skipped += 1
-                if skipped <= 5:
-                    warn(f"{path}:{line_number}: non-numeric genetic-map cell; skipped.")
-                continue
-            positions.append(position)
-            values.append(value)
-
-    if skipped > 5:
-        warn(f"{path}: {skipped} malformed genetic-map row(s) were skipped.")
-    if mode is None or not positions:
+    if scan.skipped:
+        first = f", first: '{scan.first_skipped}'" if scan.first_skipped else ""
+        warn(f"{path}: {scan.skipped} genetic-map row(s) could not be parsed and "
+             f"were skipped{first}.")
+    if scan.layout is None or not scan.positions:
         warn(f"{path}: no recombination-rate rows for {chrom}; the panel a track "
              f"is omitted.")
         return np.empty(0), np.empty(0)
 
-    positions_arr = np.asarray(positions, dtype=np.float64)
+    if scan.layout.chrom_index is None:
+        # Nothing inside the file can contradict the requested contig, so the
+        # file name is the only cross-check available.
+        guess = _filename_contig(path)
+        if guess is not None and guess.lower() != chrom.lower().removeprefix("chr"):
+            warn(f"{path}: the map has no contig column and its name suggests "
+                 f"'{guess}', not '{chrom}'; every row is still used, so check that "
+                 f"the right chromosome file was passed.")
+
+    positions_arr = np.asarray(scan.positions, dtype=np.float64)
     order = np.argsort(positions_arr, kind="stable")
     positions_arr = positions_arr[order]
-    data = np.asarray(values, dtype=np.float64)[order]
+    data = np.asarray(scan.values, dtype=np.float64)[order]
     # Duplicate positions would divide by a zero-width bin when the rate is
     # derived, so only the first row of each position survives.
     unique = np.r_[True, np.diff(positions_arr) > 0]
     positions_arr, data = positions_arr[unique], data[unique]
-    rates = _instant_rates(positions_arr, data) if mode == "derive" else data
+    rates = _instant_rates(positions_arr, data) if scan.layout.mode == "derive" else data
 
     left = int(np.searchsorted(positions_arr, start, side="left"))
     right = int(np.searchsorted(positions_arr, end, side="right"))
@@ -945,9 +1085,9 @@ def _panel_recomb(ax, positions: np.ndarray, rates: np.ndarray, start: int,
     twin.spines["right"].set_linewidth(0.8)
     twin.spines["right"].set_color(COLOUR_PRIMARY)
     twin.set_ylabel("Recombination\n(cM/Mb)", fontsize=6.5, color=COLOUR_PRIMARY,
-                    labelpad=1.2, linespacing=1.0)
+                    labelpad=0.5, linespacing=0.95)
     twin.tick_params(axis="y", labelsize=6.0, colors=COLOUR_PRIMARY, width=0.6,
-                     length=1.5, pad=2.0)
+                     length=1.2, pad=1.2)
     ax.set_zorder(twin.get_zorder() + 1)
     ax.patch.set_visible(False)
 
