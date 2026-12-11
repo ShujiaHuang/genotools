@@ -7,7 +7,8 @@ that table and draws the same publication pages without recomputing any cohort
 statistic:
 
   block overview   a  gene model (optional --gene-model) with tag-variant positions
-                      over --region when given, otherwise over the block's tag span
+                      over --region when given, otherwise over the block's tag span;
+                      an optional --recomb-map adds a right-hand cM/Mb track
                    b  lower-triangle pairwise LD r2 of the block (needs --ref-vcf)
                    c  mean tag-variant AF per cohort and 1KGP super-population, with
                       the tag-set FST from --fst-tsv as the third tick label line
@@ -26,6 +27,16 @@ silently falling back to a whole-file scan. Because the matrix is re-computed
 here, each tag's mean r2 is compared with mean_r2_to_other_tags in the table
 (MEAN_R2_TOLERANCE); a mismatch is reported as a warning that --ref-vcf is
 probably not the panel that wrote the table, instead of being drawn silently.
+
+--recomb-map draws the local recombination rate (cM/Mb) on a right-hand twin
+axis of panel a, so a block that sits in a recombination cold spot can be read
+off the same x-axis as its exons and tag variants. The map may carry a header
+naming its columns or be headerless (chr, pos, cM/Mb, cM as deCODE writes it; a
+bare chr, pos, cM map gets its rate from the adjacent-point difference dcM/dMb),
+and .gz files are read without unpacking. The printed mean is length-weighted
+over the plotted interval (trapezoid of the drawn polyline) rather than a plain
+average of the map points, because how densely a map samples an interval has
+nothing to do with the interval being described.
 
 The visual language is copied from analyze_haplotype_region.py: Paul Tol's
 colour-blind-safe blue/red/green palette, 8-pt bold lowercase panel letters
@@ -54,6 +65,7 @@ python3 plot_haplotype_region.py \
     --ref-vcf bigcsII.Combine.chr1-22X.all_parents.HighQual.vcf.gz \
     --region chr10:87863625-87971930 \
     --gene-model pten_locus_exons.bed \
+    --recomb-map 1kgp.chr10.genetic_map.txt.gz \
     --cmap YlOrRd \
     --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
     -o plots/Block_02_custom
@@ -61,6 +73,7 @@ python3 plot_haplotype_region.py \
 
 import argparse
 import csv
+import gzip
 import re
 import sys
 from dataclasses import dataclass
@@ -80,7 +93,7 @@ try:
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from matplotlib.patches import Rectangle
-    from matplotlib.ticker import FuncFormatter
+    from matplotlib.ticker import FuncFormatter, MaxNLocator
 except ImportError as exc:  # pragma: no cover - depends on the runtime image
     sys.exit(f"[ERROR] matplotlib is required to draw the figures: {exc}")
 
@@ -181,6 +194,15 @@ def parse_args() -> argparse.Namespace:
                              "contig must match --tag-tsv. Default: the block's tag span.")
     parser.add_argument("--gene-model", type=Path, default=None,
                         help="Exon BED (0-based half-open) drawn in panel a.")
+    parser.add_argument("--recomb-map", type=Path, default=None,
+                        help="Tab-separated genetic map (HapMap / 1KGP / deCODE; .gz "
+                             "is read directly) drawn as a cM/Mb track on a right-hand "
+                             "axis of panel a. A headerless 3-column chr/pos/cM map "
+                             "gets its rate from dcM/dMb.")
+    parser.add_argument("--recomb-ymax", type=float, default=None,
+                        help="Fixed upper limit of the recombination axis, e.g. 10 to "
+                             "keep low-recombination cold spots visible. Default: 1.15 x "
+                             "the region maximum; the lower limit is always 0.")
     parser.add_argument("--cmap", default="YlOrRd",
                         help="matplotlib colormap name for the LD heatmap "
                              "(default: YlOrRd).")
@@ -519,6 +541,176 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
     return exons
 
 
+# Column names accepted in a genetic-map header. HapMap/1KGP maps are usually
+# headerless, deCODE ships 'Chromosome Position cM/Mb cM', and Ensembl exports
+# write 'Chromosome Position (bp) Rate (cM/Mb) Genetic Map (cM)'.
+POSITION_COLUMNS = ("pos", "position", "bp", "position_(bp)", "position_bp",
+                    "physical_position", "physical_pos")
+RATE_COLUMNS = ("rate", "rate_(cm/mb)", "rate(cm/mb)", "recomb_rate",
+                "recombination_rate", "cm/mb", "cmmb")
+MAP_COLUMNS = ("map", "map_(cm)", "map(cm)", "cm", "cmo", "genetic_map",
+               "genetic_map_(cm)", "genetic_map(cm)")
+
+
+def _normalise_column(name: str) -> str:
+    """Lower-case a header cell and drop the '#' and spacing a map may carry."""
+    return name.strip().lstrip("#").strip().lower().replace(" ", "_")
+
+
+def _find_column(names: Sequence[str], candidates: Sequence[str]) -> Optional[int]:
+    return next((order for order, name in enumerate(names) if name in candidates), None)
+
+
+def _looks_like_header(fields: Sequence[str]) -> bool:
+    """A genetic-map header is the line whose second cell is not a number."""
+    if len(fields) < 2:
+        return False
+    try:
+        float(fields[1].replace(",", ""))
+    except ValueError:
+        return True
+    return False
+
+
+def _instant_rates(positions: np.ndarray, cumulative: np.ndarray) -> np.ndarray:
+    """Between-point rates of a cumulative map, in cM/Mb.
+
+    The centred difference keeps a point's rate from depending on which
+    neighbour happens to follow it; the two ends fall back to a one-sided
+    difference, which is all a cumulative map can offer there.
+    """
+    if positions.size < 2:
+        return np.full(positions.size, np.nan)
+    return np.gradient(cumulative, positions) * 1e6
+
+
+def load_recomb_map(path: Path, chrom: str, start: int,
+                    end: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Read the local recombination rate around one interval, in cM/Mb.
+
+    Three layouts are understood: a header naming the columns (chr / pos /
+    cM/Mb / cM in any order), a headerless 4-column map (chr, pos, cM/Mb, cM as
+    deCODE writes it) and a headerless 3-column map (chr, pos, cM) whose rate is
+    derived from dcM/dMb. Rows on other contigs are ignored, following the same
+    case-insensitive, prefix-preserving contig rule as the tag table.
+
+    Only points inside [start, end] plus one neighbour on each side are kept, so
+    the polyline still meets both edges of the panel instead of stopping short
+    of the axis. NaN and negative rates are dropped: a negative slope on a
+    cumulative map is a build error, not a recombination cold spot. Having no
+    usable point is a warning rather than an error, because the rest of the
+    figure must still be drawn.
+    """
+    if not path.exists():
+        sys.exit(f"[ERROR] --recomb-map does not exist: {path}")
+
+    positions: List[float] = []
+    values: List[float] = []  # cM/Mb when mode is "rate", cumulative cM otherwise
+    pos_index, rate_index, map_index = 1, None, None
+    mode: Optional[str] = None
+    skipped = 0
+
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt") as handle:
+        for line_number, raw in enumerate(handle, start=1):
+            body = raw.strip().lstrip("#").strip()
+            if not body or body.split(None, 1)[0].lower() in ("track", "browser"):
+                continue
+            fields = body.split("\t") if "\t" in body else body.split()
+            if mode is None and _looks_like_header(fields):
+                names = [_normalise_column(name) for name in fields]
+                found = _find_column(names, POSITION_COLUMNS)
+                pos_index = 1 if found is None else found
+                rate_index = _find_column(names, RATE_COLUMNS)
+                map_index = _find_column(names, MAP_COLUMNS)
+                if rate_index is not None:
+                    mode = "rate"
+                elif map_index is not None:
+                    mode = "derive"
+                else:
+                    sys.exit(f"[ERROR] {path}: the header names neither a cM/Mb nor a "
+                             f"cM column (found: {', '.join(names)}).")
+                continue
+            if len(fields) < 3:
+                skipped += 1
+                if skipped <= 5:
+                    warn(f"{path}:{line_number}: expected 3 or 4 genetic-map columns; "
+                         f"skipped.")
+                continue
+            if fields[0].lower() != chrom.lower():
+                continue
+            if mode is None:
+                # Headerless: a fourth column means the rate is given outright.
+                mode = "rate" if len(fields) >= 4 else "derive"
+                rate_index = 2 if mode == "rate" else None
+                map_index = None if mode == "rate" else 2
+            index = rate_index if mode == "rate" else map_index
+            try:
+                position = float(fields[pos_index].replace(",", ""))
+                value = float(fields[index].replace(",", ""))
+            except (IndexError, TypeError, ValueError):
+                skipped += 1
+                if skipped <= 5:
+                    warn(f"{path}:{line_number}: non-numeric genetic-map cell; skipped.")
+                continue
+            positions.append(position)
+            values.append(value)
+
+    if skipped > 5:
+        warn(f"{path}: {skipped} malformed genetic-map row(s) were skipped.")
+    if mode is None or not positions:
+        warn(f"{path}: no recombination-rate rows for {chrom}; the panel a track "
+             f"is omitted.")
+        return np.empty(0), np.empty(0)
+
+    positions_arr = np.asarray(positions, dtype=np.float64)
+    order = np.argsort(positions_arr, kind="stable")
+    positions_arr = positions_arr[order]
+    data = np.asarray(values, dtype=np.float64)[order]
+    # Duplicate positions would divide by a zero-width bin when the rate is
+    # derived, so only the first row of each position survives.
+    unique = np.r_[True, np.diff(positions_arr) > 0]
+    positions_arr, data = positions_arr[unique], data[unique]
+    rates = _instant_rates(positions_arr, data) if mode == "derive" else data
+
+    left = int(np.searchsorted(positions_arr, start, side="left"))
+    right = int(np.searchsorted(positions_arr, end, side="right"))
+    window = slice(max(left - 1, 0), min(right + 1, positions_arr.size))
+    positions_arr, rates = positions_arr[window], rates[window]
+
+    usable = np.isfinite(rates) & (rates >= 0.0)
+    positions_arr, rates = positions_arr[usable], rates[usable]
+    if positions_arr.size == 0:
+        warn(f"{path}: no usable (finite, non-negative) recombination rate in "
+             f"{chrom}:{start:,}-{end:,}; the panel a track is omitted.")
+    return positions_arr, rates
+
+
+def interval_weighted_mean(positions: np.ndarray, rates: np.ndarray,
+                           start: int, end: int) -> float:
+    """Length-weighted mean rate over [start, end], in cM/Mb.
+
+    The number printed on the figure has to describe the shaded area the reader
+    sees, so the drawn polyline is integrated over the part of [start, end] the
+    map covers and divided by that length; averaging the map points instead
+    would let a densely sampled cold spot outvote a long gene body. The integral
+    is the trapezoid rule, so a single covered point falls back to that value.
+    """
+    if positions.size == 0:
+        return float("nan")
+    low = max(float(start), float(positions[0]))
+    high = min(float(end), float(positions[-1]))
+    if high <= low:
+        return float(np.mean(rates))
+    grid = np.unique(np.concatenate(([low, high],
+                                     positions[(positions > low) & (positions < high)])))
+    values = np.interp(grid, positions, rates)
+    if grid.size < 2:
+        return float(values[0])
+    area = float(np.sum((values[1:] + values[:-1]) * 0.5 * np.diff(grid)))
+    return area / (high - low)
+
+
 FST_COLUMNS = ("comparison", "variant_set", "fst", "fst_ci_low", "fst_ci_high",
                "n_ref_samples", "n_kgp_samples")
 
@@ -663,7 +855,10 @@ def position_axis(span: int) -> Tuple[float, str, int]:
 
 def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
                 region_start: int, region_end: int, chrom: str,
-                scale: Tuple[float, str, int]) -> None:
+                scale: Tuple[float, str, int],
+                recomb_positions: Optional[np.ndarray] = None,
+                recomb_rates: Optional[np.ndarray] = None,
+                recomb_ymax: Optional[float] = None) -> None:
     """Panel a: optional gene model with tag-variant positions."""
     ax.hlines(0.0, region_start, region_end, color=COLOUR_TEXT, lw=1.6, zorder=2)
 
@@ -712,6 +907,54 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     # No genome build is claimed here: the tag table does not record one and the
     # block span alone cannot prove GRCh38.
     ax.set_xlabel(f"{chrom}:{region_start:,}-{region_end:,} position ({scale[1]})")
+    if recomb_positions is not None and recomb_rates is not None:
+        _panel_recomb(ax, recomb_positions, recomb_rates, region_start, region_end,
+                      recomb_ymax)
+
+
+def _panel_recomb(ax, positions: np.ndarray, rates: np.ndarray, start: int,
+                  end: int, ymax: Optional[float] = None) -> None:
+    """Panel a, twin right axis: the local recombination rate in cM/Mb.
+
+    The twin axes is pushed *below* the gene-model axes: its filled area covers
+    the whole panel, so an axes on top would hide the exon rectangles and the
+    tag-variant stems. The upper axes keeps its frame and ticks but loses its
+    background patch, which is what lets the wash show through.
+    """
+    if positions.size == 0:
+        return
+    mean_rate = interval_weighted_mean(positions, rates, start, end)
+    if ymax is not None and ymax > 0:
+        top = float(ymax)
+    else:
+        highest = float(np.max(rates))
+        top = highest * 1.15 if highest > 0 else 1.0
+
+    twin = ax.twinx()
+    twin.fill_between(positions, 0.0, rates, color=COLOUR_PRIMARY, alpha=0.14,
+                      linewidth=0.0, zorder=1)
+    twin.plot(positions, rates, color=COLOUR_PRIMARY, lw=1.0, alpha=0.85, zorder=2,
+              solid_joinstyle="round")
+    twin.set_ylim(0.0, top)
+    twin.yaxis.set_major_locator(MaxNLocator(nbins=3, steps=[1, 2, 5, 10]))
+    # Ticks read 0/1/2 rather than 0.8/1.6: the right axis is what pushes the
+    # 183 mm page wide, so the label is kept as short as the scale allows.
+    twin.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:g}"))
+    for side in ("top", "left", "bottom"):
+        twin.spines[side].set_visible(False)
+    twin.spines["right"].set_linewidth(0.8)
+    twin.spines["right"].set_color(COLOUR_PRIMARY)
+    twin.set_ylabel("Recombination\n(cM/Mb)", fontsize=6.5, color=COLOUR_PRIMARY,
+                    labelpad=1.2, linespacing=1.0)
+    twin.tick_params(axis="y", labelsize=6.0, colors=COLOUR_PRIMARY, width=0.6,
+                     length=1.5, pad=2.0)
+    ax.set_zorder(twin.get_zorder() + 1)
+    ax.patch.set_visible(False)
+
+    # Mirrors the tag-variant caption at region_start, y=1.10 on the other side.
+    if np.isfinite(mean_rate):
+        ax.text(end, 1.10, f"Mean recomb = {mean_rate:.2f} cM/Mb",
+                color=COLOUR_PRIMARY, fontsize=6.5, ha="right", va="bottom")
 
 
 def mean_pairwise_r2(tag_r2: np.ndarray) -> float:
@@ -879,7 +1122,10 @@ def plot_block_overview(path: Path, tag_infos: Sequence[TagVariant],
                         pop_samples: Dict[str, int], fst_tag: Dict[str, float],
                         region_start: int, region_end: int, chrom: str,
                         exons: Sequence[GeneExon], cmap: str,
-                        blank_reason: str) -> None:
+                        blank_reason: str,
+                        recomb_positions: Optional[np.ndarray] = None,
+                        recomb_rates: Optional[np.ndarray] = None,
+                        recomb_ymax: Optional[float] = None) -> None:
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
         "font.size": 7,
@@ -900,7 +1146,8 @@ def plot_block_overview(path: Path, tag_infos: Sequence[TagVariant],
     ax_c = figure.add_subplot(grid[1, 1])
 
     scale = position_axis(region_end - region_start + 1)
-    _panel_gene(ax_a, tag_infos, exons, region_start, region_end, chrom, scale)
+    _panel_gene(ax_a, tag_infos, exons, region_start, region_end, chrom, scale,
+                recomb_positions, recomb_rates, recomb_ymax)
     _panel_ld(ax_b, tag_infos, tag_r2, cmap, blank_reason, scale)
     _panel_frequency(ax_c, n_ref, n_nipt, ref_values, nipt_values, pops,
                      pop_values, pop_samples, fst_tag)
@@ -908,7 +1155,9 @@ def plot_block_overview(path: Path, tag_infos: Sequence[TagVariant],
     # Letters are added last because their anchor is the left edge of each
     # y-axis label, which is only known after everything is laid out. Panel a
     # has no y-axis label, and panel b has none when it is left blank, so both
-    # fall back to the first panel that does have one.
+    # fall back to the first panel that does have one. A recombination twin of
+    # panel a is deliberately not in this tuple: it carries a right-hand y-axis
+    # label, and only the left-hand labels may move the shared anchor.
     figure.canvas.draw()
     renderer = figure.canvas.get_renderer()
     edges = {id(axis): _label_left_edge(axis, renderer) for axis in (ax_a, ax_b, ax_c)}
@@ -1141,9 +1390,15 @@ def main() -> None:
     if args.block_id is not None:
         args.block_id = args.block_id.strip() or None
     for label, path in (("--tag-tsv", args.tag_tsv), ("--ref-vcf", args.ref_vcf),
-                        ("--fst-tsv", args.fst_tsv), ("--gene-model", args.gene_model)):
+                        ("--fst-tsv", args.fst_tsv), ("--gene-model", args.gene_model),
+                        ("--recomb-map", args.recomb_map)):
         if path is not None and not path.exists():
             sys.exit(f"[ERROR] {label} does not exist: {path}")
+    if args.recomb_ymax is not None:
+        if args.recomb_ymax <= 0:
+            sys.exit("[ERROR] --recomb-ymax must be a positive number of cM/Mb.")
+        if args.recomb_map is None:
+            warn("--recomb-ymax has no effect without --recomb-map.")
     cmap_name = _resolve_cmap(args.cmap).name
 
     table = read_tag_table(args.tag_tsv)
@@ -1173,6 +1428,18 @@ def main() -> None:
     if args.gene_model is not None:
         exons = load_gene_model(args.gene_model, chrom, region_start, region_end)
         log(f"Gene model: {len(exons)} exon interval(s) from {args.gene_model}.")
+
+    recomb_positions: Optional[np.ndarray] = None
+    recomb_rates: Optional[np.ndarray] = None
+    if args.recomb_map is not None:
+        recomb_positions, recomb_rates = load_recomb_map(
+            args.recomb_map, chrom, region_start, region_end)
+        if recomb_positions.size:
+            mean_rate = interval_weighted_mean(recomb_positions, recomb_rates,
+                                               region_start, region_end)
+            log(f"Recombination: {recomb_positions.size} map point(s) from "
+                f"{args.recomb_map}; mean {mean_rate:.2f} cM/Mb over "
+                f"{chrom}:{region_start:,}-{region_end:,}.")
 
     r2: Optional[np.ndarray] = None
     blank_reason = "LD r² heatmap requires --ref-vcf"
@@ -1266,7 +1533,8 @@ def main() -> None:
     plot_block_overview(overview, tags, r2, n_ref, n_nipt,
                         [tag.ref_af for tag in tags], [tag.nipt_af for tag in tags],
                         pops, pop_values, pop_samples, fst_tag,
-                        region_start, region_end, chrom, exons, cmap_name, blank_reason)
+                        region_start, region_end, chrom, exons, cmap_name, blank_reason,
+                        recomb_positions, recomb_rates, args.recomb_ymax)
     log(f"Wrote {overview}")
 
     if not fst_rows:
