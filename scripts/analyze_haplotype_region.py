@@ -94,7 +94,9 @@ python analyze_haplotype_region.py \
     -o haplotype_region
 
 Outputs (all prefixed by -o/--out-prefix):
-  .haplotype_tag_variants.tsv tag-variant coordinates, reference/NIPT/1KGP AF and mean r2
+  .haplotype_tag_variants.tsv tag-variant coordinates, reference/NIPT/1KGP AF and mean r2;
+                              with --vep-vcf it also carries the VEP columns
+                              (SYMBOL ... CLIN_SIG) after the per-population AF columns
   .fst_summary.tsv            FST for the tag set and the region-wide union; with
                               --all-blocks it gains a leading block_id and one tag-set
                               row per block (region_all rows are labelled All)
@@ -102,8 +104,8 @@ Outputs (all prefixed by -o/--out-prefix):
   .Figure2_Concordance.pdf    AF concordance and imputation recovery curves
   .Figure3_FST_Comparison.pdf cross-population FST and variant support
   .all_haplotype_blocks.tsv   per-block carriers/AF summary (only with --all-blocks)
-  .all_haplotype_tag_variants.tsv merged tag details with a leading block_id
-                              (only with --all-blocks)
+  .all_haplotype_tag_variants.tsv merged tag details with a leading block_id and the
+                              same VEP columns (only with --all-blocks)
 """
 
 import argparse
@@ -134,6 +136,10 @@ SUPER_POP_ORDER = ("EAS", "SAS", "EUR", "AMR", "AFR")
 # Reserved block_id for rows that belong to no exported block: the region-wide
 # union, and the captured tag set when no r2 component reaches --min-block-size.
 ALL_BLOCK_ID = "All"
+# VEP CSQ fields copied into the tag tables when --vep-vcf is given, in the order the
+# columns appear (after the per-population AF columns, before mean_r2_to_other_tags).
+VEP_FIELDS = ("SYMBOL", "MANE", "MANE_SELECT", "Feature", "Consequence",
+              "IMPACT", "HGVSc", "HGVSp", "CLIN_SIG")
 CORE_DOSAGE = 0.80
 PARTIAL_DOSAGE = 0.20
 RECOVERY_BINS = ((1, 1, "1"), (2, 5, "2-5"), (6, 15, "6-15"),
@@ -256,9 +262,10 @@ def parse_args() -> argparse.Namespace:
                         help="Optional BED file with exon intervals (0-based half-open) drawn "
                              "in Figure 1A; rows on other contigs are ignored.")
     parser.add_argument("--vep-vcf", type=Path, default=None,
-                        help="Optional sites-only VEP VCF/BCF whose INFO/CSQ annotates the "
-                             "gene region of each tag variant (exon, intron, UTR, ...); the "
-                             "tag table gains a vep_consequence column after rsid.")
+                        help="Optional sites-only VEP VCF/BCF whose INFO/CSQ annotates each "
+                             "tag variant; the tag tables gain SYMBOL, MANE, MANE_SELECT, "
+                             "Feature, Consequence, IMPACT, HGVSc, HGVSp and CLIN_SIG "
+                             "columns after the per-population AF columns.")
     parser.add_argument("--min-ac", type=int, default=20,
                         help="Minimum reference-panel allele count for candidate tag variants (default: 20).")
     parser.add_argument("--max-ac", type=int, default=45,
@@ -897,28 +904,35 @@ def _representative_csq(entries: Sequence[Dict[str, str]]) -> Dict[str, str]:
     return entries[0] if entries else {}
 
 
-def load_vep_consequences(path: Path, chrom: str, start: int, end: int,
-                          keys: Sequence[VariantKey]) -> Dict[VariantKey, str]:
-    """Gene-region consequence of each variant (exon, intron, UTR, ...) from VEP.
+def load_vep_annotations(path: Path, chrom: str, start: int, end: int,
+                         keys: Sequence[VariantKey]) -> Dict[VariantKey, Dict[str, str]]:
+    """One representative VEP CSQ entry per variant, limited to VEP_FIELDS.
 
-    The VEP file is a sites-only VCF/BCF carrying the Ensembl VEP ``Consequence``
-    field in INFO/CSQ. Multi-allelic records are matched per ALT allele through
-    ALLELE_NUM. One string is kept per variant: its MANE Select transcript's
-    consequence, falling back to the canonical transcript and then to the first
-    CSQ entry. Variants the file does not annotate are simply absent from the
-    result, so the caller can write them as NA.
+    The VEP file is a sites-only VCF/BCF carrying the Ensembl VEP CSQ field in
+    INFO. Multi-allelic records are matched per ALT allele through ALLELE_NUM. One
+    entry is kept per variant: its MANE Select transcript's annotation, falling
+    back to the canonical transcript and then to the first CSQ entry. Fields the
+    CSQ Format does not declare are reported once and left empty (written as NA);
+    variants the file does not annotate at all are absent from the result, so the
+    caller can distinguish "not requested", "unannotated" and "annotated".
     """
     wanted = set(keys)
-    consequences: Dict[VariantKey, str] = {}
+    annotations: Dict[VariantKey, Dict[str, str]] = {}
     with pysam.VariantFile(str(path)) as vcf:
         fields = csq_format_fields(vcf.header)
         if not fields:
             sys.exit(f"[ERROR] --vep-vcf carries no INFO/CSQ Format description: {path}")
+            
+        absent = [name for name in VEP_FIELDS if name not in fields]
+        if absent:
+            warn(f"--vep-vcf CSQ Format lacks {', '.join(absent)}; those column(s) are "
+                 f"written as NA.")
+            
         contig = resolve_contig(vcf.header, chrom, path)
         for record in region_records(vcf, contig, start, end, path):
             if "CSQ" not in record.info or record.alts is None:
                 continue
-            
+
             raw = record.info["CSQ"]
             rows = [raw] if isinstance(raw, str) else list(raw)
             entries = [dict(zip(fields, str(row).split("|"))) for row in rows]
@@ -926,15 +940,18 @@ def load_vep_consequences(path: Path, chrom: str, start: int, end: int,
                 key = (record.chrom.lower(), record.pos, record.ref, alt)
                 if key not in wanted:
                     continue
-                
+
                 hits = [entry for entry in entries
                         if not (str(entry.get("ALLELE_NUM", "")).isdigit()
                                 and int(entry["ALLELE_NUM"]) != alt_index)]
-                consequence = _representative_csq(hits).get("Consequence", "").strip()
-                if consequence:
-                    consequences[key] = consequence
+                entry = _representative_csq(hits)
+                values = {name: str(entry.get(name, "")).strip() for name in VEP_FIELDS}
+                # An entry without a Consequence carries no usable annotation; keeping
+                # it would make the variant look annotated while every column is NA.
+                if values["Consequence"]:
+                    annotations[key] = values
 
-    return consequences
+    return annotations
 
 
 def _jackknife_fst(numerator: np.ndarray, denominator: np.ndarray) -> Tuple[float, float, float]:
@@ -1075,10 +1092,19 @@ def _format_float(value: float, digits: int) -> str:
     return f"{value:.{digits}f}" if value is not None and np.isfinite(value) else "NA"
 
 
-def _tag_table_header(pop_columns: Sequence[str]) -> List[str]:
-    header = ["chrom", "pos", "rsid", "vep_consequence", "ref", "alt", "ref_ac",
+def _tag_table_header(pop_columns: Sequence[str], with_vep: bool) -> List[str]:
+    """Tag-table columns.
+
+    The VEP block sits between the per-population AF columns and the LD summary so
+    every statistic keeps its position; without --vep-vcf it is omitted entirely
+    instead of being written as a row of NA columns.
+    """
+    header = ["chrom", "pos", "rsid", "ref", "alt", "ref_ac",
               "ref_an", "ref_af", "nipt_ac", "nipt_an", "nipt_af"]
     header.extend(f"af_{pop}" for pop in pop_columns)
+    if with_vep:
+        header.extend(VEP_FIELDS)
+        
     header.append("mean_r2_to_other_tags")
     header.append("min_r2_to_other_tags")
     return header
@@ -1088,8 +1114,13 @@ def _tag_table_rows(tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray,
                     nipt_variants: Dict[VariantKey, VariantInfo],
                     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
                     pop_columns: Sequence[str],
-                    vep_consequences: Dict[VariantKey, str]) -> Iterator[List[object]]:
-    """One output row per tag variant; tag_r2 must be the square submatrix of the block."""
+                    vep_annotations: Optional[Dict[VariantKey, Dict[str, str]]]
+                    ) -> Iterator[List[object]]:
+    """One output row per tag variant; tag_r2 must be the square submatrix of the block.
+
+    ``vep_annotations`` is None when --vep-vcf was not given, which keeps the VEP
+    columns out of both the header and the rows.
+    """
     n_tags = len(tag_infos)
     for index, info in enumerate(tag_infos):
         if n_tags > 1:
@@ -1100,21 +1131,26 @@ def _tag_table_rows(tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray,
         else:
             mean_r2 = float("nan")
             min_r2 = float("nan")
+            
         nipt = nipt_variants.get(info.key)
-        row: List[object] = [info.chrom, info.pos, info.rsid,
-                             vep_consequences.get(info.key, "NA"),
-                             info.ref, info.alt,
+        row: List[object] = [info.chrom, info.pos, info.rsid, info.ref, info.alt,
                              info.ac, info.an, _format_float(info.af, 6)]
         if nipt is None:
             row.extend(["NA", "NA", "NA"])
         else:
             row.extend([nipt.ac, nipt.an, _format_float(nipt.af, 6)])
+        
         for pop in pop_columns:
             pair = kgp_counts.get(pop, {}).get(info.key)
-            row.append(_format_float(pair[0] / pair[1], 6)
-                       if pair is not None and pair[1] > 0 else "NA")
+            row.append(_format_float(pair[0] / pair[1], 6) if pair is not None and pair[1] > 0 else "NA")
+            
+        if vep_annotations is not None:
+            values = vep_annotations.get(info.key, {})
+            row.extend(values.get(name) or "NA" for name in VEP_FIELDS)
+        
         row.append(_format_float(mean_r2, 4))
         row.append(_format_float(min_r2, 4))
+        
         yield row
 
 
@@ -1122,12 +1158,13 @@ def write_tag_table(path: Path, tag_infos: Sequence[VariantInfo], tag_r2: np.nda
                     nipt_variants: Dict[VariantKey, VariantInfo],
                     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
                     pop_columns: Sequence[str],
-                    vep_consequences: Dict[VariantKey, str]) -> None:
+                    vep_annotations: Optional[Dict[VariantKey, Dict[str, str]]]) -> None:
+    
     with open(path, "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        writer.writerow(_tag_table_header(pop_columns))
+        writer.writerow(_tag_table_header(pop_columns, vep_annotations is not None))
         writer.writerows(_tag_table_rows(tag_infos, tag_r2, nipt_variants, kgp_counts,
-                                         pop_columns, vep_consequences))
+                                         pop_columns, vep_annotations))
 
 
 def write_block_tag_table(path: Path,
@@ -1135,14 +1172,14 @@ def write_block_tag_table(path: Path,
                           nipt_variants: Dict[VariantKey, VariantInfo],
                           kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]],
                           pop_columns: Sequence[str],
-                          vep_consequences: Dict[VariantKey, str]) -> None:
+                          vep_annotations: Optional[Dict[VariantKey, Dict[str, str]]]) -> None:
     """Merged tag table: the --haplotype_tag_variants.tsv format plus a leading block_id."""
     with open(path, "w", newline="") as handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
-        writer.writerow(["block_id"] + _tag_table_header(pop_columns))
+        writer.writerow(["block_id"] + _tag_table_header(pop_columns, vep_annotations is not None))
         for block_id, tag_infos, tag_r2 in blocks:
             for row in _tag_table_rows(tag_infos, tag_r2, nipt_variants, kgp_counts,
-                                       pop_columns, vep_consequences):
+                                       pop_columns, vep_annotations):
                 writer.writerow([block_id] + row)
 
 
@@ -1288,8 +1325,7 @@ def _panel_ld(ax, tag_infos: Sequence[VariantInfo], tag_r2: np.ndarray) -> None:
     """Panel B: lower-triangle LD r2 heatmap of the captured tag-variant set."""
     n_tags = len(tag_infos)
     if n_tags == 0:
-        ax.text(0.5, 0.5, "No tag variants captured", ha="center", va="center",
-                transform=ax.transAxes)
+        ax.text(0.5, 0.5, "No tag variants captured", ha="center", va="center", transform=ax.transAxes)
         ax.set_axis_off()
         return
     
@@ -1574,6 +1610,7 @@ def _shown_fst(value: float, floor_zero: bool = False) -> float:
     """
     if floor_zero and np.isfinite(value):
         return max(0.0, float(value))
+    
     return float(value)
 
 
@@ -1882,21 +1919,6 @@ def main() -> None:
     figure2 = Path(f"{out_prefix}.Figure2_Concordance.pdf")
     fst_figure = Path(f"{out_prefix}.Figure3_FST_Comparison.pdf")
 
-    # The gene region of a tag variant (exon, intron, UTR, ...) comes from VEP and
-    # only annotates the tag table; every statistic above is independent of it.
-    vep_consequences: Dict[VariantKey, str] = {}
-    if args.vep_vcf is not None:
-        vep_consequences = load_vep_consequences(args.vep_vcf, chrom, region_start,
-                                                 region_end, tag_keys)
-        n_missing = sum(1 for key in tag_keys if key not in vep_consequences)
-        if n_missing:
-            warn(f"{n_missing} tag variant(s) are not annotated in --vep-vcf and are written "
-                 f"with vep_consequence=NA.")
-        log(f"VEP annotation: {len(vep_consequences):,}/{len(tag_keys):,} tag variants "
-            f"carry a consequence.")
-    else:
-        warn("No --vep-vcf was supplied; the vep_consequence column of the tag table is NA.")
-
     # --all-blocks exports every r2 component that is large enough to be scored on
     # its own; the default single-block path is left untouched.
     blocks = select_blocks(components, candidate_infos, args.min_block_size) \
@@ -1910,6 +1932,49 @@ def main() -> None:
     captured_block_id = next(
         (block_id for block_id, indices in blocks
          if {candidate_infos[index].key for index in indices} == set(tag_keys)), "")
+
+    # Every exported block's tags, deduplicated in first-seen order; the shared NIPT
+    # pass below and the VEP fetch both work off this union.
+    block_keys: List[VariantKey] = []
+    block_key_index: Dict[VariantKey, int] = {}
+    for _, indices in blocks:
+        for index in indices:
+            key = candidate_infos[index].key
+            if key not in block_key_index:
+                block_key_index[key] = len(block_keys)
+                block_keys.append(key)
+
+    # The gene region of a tag variant (exon, intron, UTR, ...) comes from VEP and
+    # only annotates the tag tables; every statistic above is independent of it.
+    # --all-blocks annotates the union of the captured set and every exported block,
+    # otherwise the merged table would be NA for every block but the captured one.
+    vep_annotations: Optional[Dict[VariantKey, Dict[str, str]]] = None
+    if args.vep_vcf is not None:
+        vep_keys = list(dict.fromkeys(tag_keys + block_keys))
+        vep_annotations = load_vep_annotations(args.vep_vcf, chrom, region_start,
+                                               region_end, vep_keys)
+        tag_key_set = set(tag_keys)
+        # Tags that only the merged table needs, so the two warnings below never
+        # repeat the same captured variant.
+        extra_block_keys = [key for key in block_keys if key not in tag_key_set]
+        n_missing_tag = sum(1 for key in tag_keys if key not in vep_annotations)
+        if n_missing_tag:
+            warn(f"{n_missing_tag}/{len(tag_keys)} captured tag variant(s) are not annotated "
+                 f"in --vep-vcf; their VEP columns are written as NA.")
+            
+        n_missing_block = sum(1 for key in extra_block_keys
+                              if key not in vep_annotations)
+        if n_missing_block:
+            warn(f"{n_missing_block}/{len(extra_block_keys)} tag variant(s) unique to the "
+                 f"exported blocks are not annotated in --vep-vcf; their VEP columns are "
+                 f"written as NA.")
+            
+        log(f"VEP annotation: {sum(1 for key in vep_keys if key in vep_annotations):,}"
+            f"/{len(vep_keys):,} requested variants carry a consequence "
+            f"({len(tag_keys):,} captured tags, {len(extra_block_keys):,} more in "
+            f"exported blocks).")
+    else:
+        warn("No --vep-vcf was supplied; the tag tables carry no VEP columns.")
 
     ref_counts = {key: (info.ac, info.an) for key, info in ref_cohort.variants.items()}
     kgp_counts: Dict[str, Dict[VariantKey, Tuple[int, int]]] = {}
@@ -1932,10 +1997,8 @@ def main() -> None:
         log_missing_fill("F_ST haplotype_tag_variants", tag_keys, ref_counts, kgp_counts, pops)
         block_fst_values: Dict[str, List[Tuple[str, float]]] = {}
         for pop in pops:
-            tag_result = hudson_fst(tag_keys, ref_counts, kgp_counts[pop],
-                                    ref_cohort.n_samples, kgp_samples[pop])
-            region_result = hudson_fst(union_keys_list, ref_counts, kgp_counts[pop],
-                                       ref_cohort.n_samples, kgp_samples[pop])
+            tag_result = hudson_fst(tag_keys, ref_counts, kgp_counts[pop], ref_cohort.n_samples, kgp_samples[pop])
+            region_result = hudson_fst(union_keys_list, ref_counts, kgp_counts[pop], ref_cohort.n_samples, kgp_samples[pop])
 
             fst_tag[pop] = tag_result.fst
             # --all-blocks: one tag-set row per exported block so a downstream plot
@@ -1948,6 +2011,7 @@ def main() -> None:
                 fst_rows.append(_fst_row(block_id, "haplotype_tag_variants", result,
                                          pop, ref_cohort.n_samples, kgp_samples[pop]))
                 block_fst_values.setdefault(block_id, []).append((pop, result.fst))
+
             if not captured_block_id:
                 # No component reaches --min-block-size, so the captured set is not an
                 # exported block; it is still the tag set this run scored and is
@@ -1955,6 +2019,7 @@ def main() -> None:
                 fst_rows.append(_fst_row(ALL_BLOCK_ID, "haplotype_tag_variants",
                                          tag_result, pop, ref_cohort.n_samples,
                                          kgp_samples[pop]))
+                
             fst_rows.append(_fst_row(ALL_BLOCK_ID, "region_all", region_result, pop,
                                      ref_cohort.n_samples, kgp_samples[pop]))
             log(f"Hudson FST REF vs {pop}: tag set {tag_result.fst:.4f} "
@@ -1963,6 +2028,7 @@ def main() -> None:
                 f"{region_result.fst:.4f} "
                 f"[{region_result.ci_low:.4f}, {region_result.ci_high:.4f}] "
                 f"({region_result.n_used:,}/{region_result.n_total:,} variants).")
+        
         for block_id, values in block_fst_values.items():
             n_sites = next(row["n_variants_total"] for row in fst_rows
                            if row["block_id"] == block_id)
@@ -1991,17 +2057,10 @@ def main() -> None:
     if blocks:
         # One extra NIPT pass over the union of block tags instead of one pass per
         # block; load_nipt_panel returns rows in the order of the keys it is given.
-        block_keys: List[VariantKey] = []
-        block_key_index: Dict[VariantKey, int] = {}
-        for _, indices in blocks:
-            for index in indices:
-                key = candidate_infos[index].key
-                if key not in block_key_index:
-                    block_key_index[key] = len(block_keys)
-                    block_keys.append(key)
         _, block_haplotypes, _ = load_nipt_panel(
             args.nipt_vcf, chrom, region_start, region_end, clean_samples, block_keys,
             label="NIPT cohort (all blocks)")
+        
         block_nipt_coverage: List[Tuple[str, int, int]] = []
         for block_id, indices in blocks:
             block_infos = [candidate_infos[index] for index in indices]
@@ -2049,8 +2108,9 @@ def main() -> None:
                  + "; absent tag rows contribute a zero dosage, so these NIPT carrier "
                    "frequencies are conservative (NA when no tag is found).")
 
-    write_tag_table(tag_table, tag_infos, tag_r2, nipt_cohort.variants, kgp_counts, pop_columns,
-                    vep_consequences)
+    write_tag_table(tag_table, tag_infos, tag_r2, nipt_cohort.variants, 
+                    kgp_counts, pop_columns,
+                    vep_annotations)
     write_fst_table(fst_table, fst_rows, include_block_id=args.all_blocks)
 
     if args.all_blocks:
@@ -2058,7 +2118,7 @@ def main() -> None:
         block_tag_table = Path(f"{out_prefix}.all_haplotype_tag_variants.tsv")
         write_block_summary(block_summary_table, block_summary_rows)
         write_block_tag_table(block_tag_table, block_tag_tables, nipt_cohort.variants,
-                              kgp_counts, pop_columns, vep_consequences)
+                              kgp_counts, pop_columns, vep_annotations)
         log(f"Wrote {block_summary_table} ({len(block_summary_rows)} block(s))")
         log(f"Wrote {block_tag_table}")
 
