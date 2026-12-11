@@ -6,7 +6,8 @@ The analysis run writes *.haplotype_tag_variants.tsv (or the merged
 that table and draws the same publication figures without recomputing any cohort
 statistic:
 
-  Figure 1   a  gene model (optional --gene-model) with tag-variant positions
+  Figure 1   a  gene model (optional --gene-model) with tag-variant positions over
+                --region when given, otherwise over the block's tag span
              b  lower-triangle pairwise LD r2 of the block (needs --ref-vcf)
              c  mean tag-variant AF per cohort and 1KGP super-population, with
                 the tag-set FST from --fst-tsv as the third tick label line
@@ -47,6 +48,7 @@ python3 plot_haplotype_region.py \
 
 import argparse
 import csv
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,6 +155,10 @@ def parse_args() -> argparse.Namespace:
                         help=".fst_summary.tsv; supplies the tag-set FST in Figure 1c "
                              "and enables Figure 3. With --all-blocks its leading "
                              "block_id selects the plotted block's tag rows.")
+    parser.add_argument("--region", default=None,
+                        help="Interval plotted in Figure 1a as chr:start-end (1-based "
+                             "inclusive); it also sets the --gene-model trimming. The "
+                             "contig must match --tag-tsv. Default: the block's tag span.")
     parser.add_argument("--gene-model", type=Path, default=None,
                         help="Exon BED (0-based half-open) drawn in Figure 1a.")
     parser.add_argument("--cmap", default="YlOrRd",
@@ -164,6 +170,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("-o", "--out-prefix", required=True, type=Path,
                         help="Output prefix; the PDFs get a fixed suffix.")
     return parser.parse_args()
+
+
+def parse_region(token: str) -> Tuple[str, int, int]:
+    """Parse a bcftools/samtools style 'contig:start-end' region (1-based, inclusive)."""
+    match = re.match(r"^(.+?):([\d,]+)[-\u2013:]([\d,]+)$", token.strip())
+    if not match:
+        sys.exit(f"[ERROR] Cannot parse region '{token}'. Expected 'contig:start-end'.")
+
+    chrom = match.group(1)
+    start = int(match.group(2).replace(",", ""))
+    end = int(match.group(3).replace(",", ""))
+    if end < start:
+        start, end = end, start
+    if start < 1:
+        sys.exit(f"[ERROR] Region start must be >= 1 (got {start} in '{token}').")
+
+    return chrom, start, end
 
 
 def _normalise_column(name: str) -> str:
@@ -1053,11 +1076,26 @@ def main() -> None:
 
     table = read_tag_table(args.tag_tsv)
     block_id, block_rows = select_block(table, args.block_id)
-    tags, chrom, region_start, region_end = build_tag_variants(table, block_rows)
+    tags, chrom, tag_start, tag_end = build_tag_variants(table, block_rows)
     title = f"block '{block_id}'" if block_id is not None else "tag set"
     log(f"{args.tag_tsv}: {title} with {len(tags)} tag variant(s) on "
-        f"{chrom}:{region_start:,}-{region_end:,} "
-        f"({region_end - region_start + 1:,} bp).")
+        f"{chrom}:{tag_start:,}-{tag_end:,} "
+        f"({tag_end - tag_start + 1:,} bp).")
+
+    # Panel a spans --region when given, otherwise the tag span; panel b keeps
+    # fetching only the tag span either way.
+    region_start, region_end = tag_start, tag_end
+    if args.region is not None:
+        region_chrom, region_start, region_end = parse_region(args.region)
+        if region_chrom.lower() != chrom.lower():
+            sys.exit(f"[ERROR] --region contig '{region_chrom}' does not match "
+                     f"'{chrom}' in --tag-tsv.")
+        outside = [tag.pos for tag in tags if not region_start <= tag.pos <= region_end]
+        if outside:
+            warn(f"--region {args.region} excludes {len(outside)} of {len(tags)} tag "
+                 f"variant(s); those positions fall outside the Figure 1a axis.")
+        log(f"Plotted interval: {chrom}:{region_start:,}-{region_end:,} "
+            f"({region_end - region_start + 1:,} bp) from --region.")
 
     exons: List[GeneExon] = []
     if args.gene_model is not None:
@@ -1070,9 +1108,9 @@ def main() -> None:
         warn("No --ref-vcf supplied; Figure 1 panel b (LD heatmap) is left blank.")
     else:
         r2, n_found, n_unphased, n_samples = load_block_r2(
-            args.ref_vcf, chrom, region_start, region_end, tags)
+            args.ref_vcf, chrom, tag_start, tag_end, tags)
         log(f"LD: {n_found}/{len(tags)} tag variant(s) found in {args.ref_vcf} "
-            f"({n_samples:,} samples), fetched from {chrom}:{region_start:,}-{region_end:,}.")
+            f"({n_samples:,} samples), fetched from {chrom}:{tag_start:,}-{tag_end:,}.")
         if n_found < len(tags):
             warn(f"{len(tags) - n_found} tag variant(s) are absent from --ref-vcf; "
                  f"their heatmap rows are blank and excluded from Mean LD r².")
