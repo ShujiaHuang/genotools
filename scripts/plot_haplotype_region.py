@@ -53,17 +53,34 @@ do with the interval being described.
 --gene-model takes a plain exon BED: column 4 labels the box and column 5, when
 it reads '+' or '-', gives the transcript strand, so a stock GENCODE/RefSeq
 export (chr, start, end, gene_name, strand) is drawn as it is. The exons of one
-gene are joined by a thin intron line and carry small '>' / '<' arrows in the
-gaps to show which way the transcript runs; a gene with a single exon, or one
-whose introns are too narrow at this zoom, puts the direction on its label
-instead (PTEN →, ← KLLN). Every exon of a named gene keeps its box but the name
-is printed once, in the middle of the gene's own span (first exon to last), so
-a multi-exon gene is not named on every box -- a 4-column file that repeats one
-gene name on every exon is therefore named once too. A '.' still means 'box
-only', a blank label is numbered by rank, and without a fifth column no arrows
-or direction marks are drawn at all. A row that lost its strand cell while its
-gene keeps one is still the same gene: it is drawn with the direction the rest
-of its rows give.
+gene are joined by a thin intron line and carry small arrowheads in the gaps to
+show which way the transcript runs; a gene with a single exon, or one whose
+introns are too narrow at this zoom, has its own box tapered into an arrow
+instead, so its direction is read off the shape of the box. Every gene is
+marked the same way -- on its gene, never on its name -- so no label carries a
+glyph its neighbour's does not, and every exon of a named gene keeps its box.
+The name is printed once, in the middle of the gene's own span (first exon to
+last), so a multi-exon gene is not named on every box -- a 4-column file that
+repeats one gene name on every exon is therefore named once too. A '.' still
+means 'box only', a blank label is numbered by rank, and without a fifth column
+no arrows or direction marks are drawn at all. A row that lost its strand cell
+while its gene keeps one is still the same gene: it is drawn with the direction
+the rest of its rows give.
+
+A locus usually holds more than one gene, and two genes drawn on one baseline
+overprint each other's boxes, arrows and names until neither start nor end can
+be read. Panel a therefore stacks them the LocusZoom way: every named gene is a
+unit, units are sorted by their left edge and packed greedily into the first
+track row whose genes they do not overlap, and each gene draws its baseline,
+boxes, intron arrows and name across its own start and end only -- so two
+neighbours that do share a row stay as far apart as the BED puts them. The tag
+variant stems hang from one fixed line above the rows and never run down behind
+the boxes. The page grows by one row period per extra row -- 0.30 in (7.6 mm) of
+panel a, the height that holds an exon box plus the gene name under it -- and
+stops at 8.6 in (218 mm), under the 225 mm two-column limit. Panels b and c keep
+their own size, which is why a single-gene model looks exactly as it did. Rows
+whose fourth cell numbers a box (E1, exon_3) are not genes and stay on the first
+row, as a plain exon BED has always been drawn.
 
 The visual language is copied from analyze_haplotype_region.py: Paul Tol's
 colour-blind-safe blue/red/green palette, 8-pt bold lowercase panel letters
@@ -133,7 +150,7 @@ try:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
-    from matplotlib.patches import Rectangle
+    from matplotlib.patches import Polygon, Rectangle
     from matplotlib.ticker import FuncFormatter, MaxNLocator
 except ImportError as exc:  # pragma: no cover - depends on the runtime image
     sys.exit(f"[ERROR] matplotlib is required to draw the figures: {exc}")
@@ -172,18 +189,62 @@ class GeneExon:
 LABEL_HIDDEN = "."
 
 # Direction marks for a transcript. A strand is only ever the literal '+' or '-'
-# (anything else reads as unknown), and a gene whose introns cannot carry an
-# arrow prints LABEL_GLYPH on its label instead. The intron arrowhead is drawn as
-# a two-stroke chevron: one arrow every ~4% of the plotted span, kept
-# INTRON_ARROW_MARGIN clear of the (widened) exon boxes on both sides, and sized
-# in span fractions across and in panel units up (an exon box is 0.32) so that it
-# stays legible at any zoom without depending on font metrics.
+# (anything else reads as unknown). The direction is never on the name: a
+# multi-exon gene puts an arrowhead in each intron, and a gene with no intron to
+# mark -- one exon, or introns too narrow at this zoom -- tapers the box its
+# transcript ends in into an arrow, so the box itself points the way. Every gene
+# is therefore marked the same way, so no label carries a glyph that its
+# neighbour's gene already shows. The arrowhead is a two-stroke chevron: one
+# every ~4% of the plotted span, kept INTRON_ARROW_MARGIN clear of the (widened)
+# exon boxes on both sides, and sized in span fractions across and in panel units
+# up (an exon box is 0.32) so that it stays legible at any zoom without depending
+# on font metrics.
 STRANDS = ("+", "-")
-LABEL_GLYPH = {"+": "\u2192", "-": "\u2190"}
 INTRON_ARROW_STEP = 0.04
 INTRON_ARROW_MARGIN = 0.006
 INTRON_ARROW_HALF_WIDTH = 0.006
 INTRON_ARROW_HALF_HEIGHT = 0.07
+
+# Panel a stacks genes the way LocusZoom does: two genes whose BED spans overlap
+# get a baseline each instead of overprinting one line, so neither box, arrow nor
+# name can be read as the other's. A gene then draws only across its own start
+# and end, which leaves the ground bare between two neighbours that do share a
+# row -- the gap between them is the gap their BED intervals give, so a reader can
+# see where one gene stops without a label having to say so. The page grows with
+# the rows while panels b and c keep the height they have at one row (see
+# overview_geometry).
+#
+# The tag-variant stems hang from one fixed rule whatever the track count: a
+# lollipop belongs to the top of panel a, above every gene row. Running the stems
+# down through the rows instead would turn them into a grid of rules behind the
+# exon boxes, and a variant would look like it belonged to each gene in turn. The
+# rule itself is drawn too: a stem that just stops in mid-air reads as a line
+# that lost its baseline.
+TAG_STEM_BOTTOM = 0.22          # foot of the tag-variant stems, panel units
+# Baseline-to-baseline distance of two track rows, in panel units. One row has
+# to hold an exon box (0.16 above its baseline) and the whole name printed under
+# it: the label's top is at -0.30 and its box -- the '→' glyph included -- falls
+# to about -0.48 at 5.8 pt. Two rows therefore need 0.48 of label plus 0.16 of
+# the next row's box, and 0.66 leaves them a hair apart even when a gene of the
+# row below sits directly under the name. This is the only number the rows are
+# spaced by -- the page buys exactly one row period of height per row, so every
+# row keeps the size a single-gene model has always been drawn at.
+GENE_TRACK_PITCH = 0.66         # baseline-to-baseline distance, panel units
+PANEL_A_TOP = 1.18              # top of panel a's data range
+PANEL_A_SINGLE_BOTTOM = -0.62   # bottom of panel a with a single labelled track
+
+# 'E1' / 'exon_3' numbers a box in a plain exon BED; it does not name a gene, so
+# the packing leaves those rows on the first track instead of stacking one gene's
+# own exons. Their label and strand mark are drawn exactly as before.
+EXON_LABELS = re.compile(r"^[Ee](?:[Xx][Oo][Nn])?[ _.\-]?\d+[A-Za-z]?$")
+
+# Page geometry of the block overview before any gene track is added: the lower
+# row is square only at this height, so it is the unit the extra tracks are
+# measured against and must not drift.
+PLOT_BASE_HEIGHT_IN = 4.4
+PLOT_ROW_RATIOS = (1.05, 2.35)
+PLOT_BASE_HSPACE = 0.55
+PLOT_MAX_HEIGHT_IN = 8.6        # 218 mm, under the 225 mm two-column limit
 
 # Colour-blind-safe palette shared with analyze_haplotype_region.py. The hues
 # follow Paul Tol's qualitative schemes (blue / red / green plus a neutral grey)
@@ -278,11 +339,21 @@ def parse_args() -> argparse.Namespace:
                              "fourth column labels each exon: '.' keeps the box but "
                              "hides the label, and a gene name is printed once, in "
                              "the middle of that gene's span. A fifth column of "
-                             "'+' or '-' is the transcript strand and adds '>' / "
-                             "'<' arrows in the introns, or an arrow on the label "
-                             "of a gene too short for one. Rows without a label are "
+                             "'+' or '-' is the transcript strand and adds vector "
+                             "arrowheads to the introns, or tapers the exon the "
+                             "transcript ends in into an arrow when the gene is too "
+                             "short to hold an intron arrow. The direction is never "
+                             "drawn on the name, so every gene is marked alike. "
+                             "Rows without a "
+                             "label are "
                              "numbered 1, 2, 3 by coordinate, so they read left to "
-                             "right even when the file is not sorted.")
+                             "right even when the file is not sorted. "
+                             "Several genes in the window are stacked: genes whose "
+                             "BED intervals overlap are drawn on separate LocusZoom-"
+                             "style track rows and the page grows by about 8 mm "
+                             "per extra row. Each gene is drawn across its own "
+                             "start and end only, so genes that do share a row are "
+                             "separated by the gap the file gives.")
     parser.add_argument("--recomb-map", type=Path, default=None,
                         help="Genetic map drawn as a cM/Mb track on a right-hand "
                              "axis of panel a. A SHAPEIT5/GLIMPSE2 'pos chr cM' gmap "
@@ -622,6 +693,17 @@ def _gene_name(label: str) -> str:
     if not value or value == LABEL_HIDDEN or value.isdigit():
         return ""
     return value
+
+
+def _is_exon_label(name: str) -> bool:
+    """True for an 'E1' / 'exon_3' cell, which numbers a box instead of a gene.
+
+    A plain exon BED labels its rows E1, E2, ... while the whole file describes
+    one gene, so treating those as gene names would stack a single gene's own
+    exons across several tracks. Only the track packing skips them: the label and
+    the strand mark of such a row are still drawn the way they always were.
+    """
+    return bool(EXON_LABELS.match(name.strip()))
 
 
 def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneExon]:
@@ -1148,8 +1230,17 @@ def position_axis(span: int) -> Tuple[float, str, int]:
     return 1.0, "bp", 0
 
 
+def _chevron(tip: float, facing: float, span: int,
+             y_base: float) -> Tuple[List[float], List[float]]:
+    """One arrowhead: two strokes from a tail above and below the line to the tip."""
+    half_width = span * INTRON_ARROW_HALF_WIDTH
+    half_height = INTRON_ARROW_HALF_HEIGHT
+    return ([tip - facing * half_width, tip, tip - facing * half_width],
+            [y_base + half_height, y_base, y_base - half_height])
+
+
 def _draw_introns(ax, boxes: Sequence[Tuple[GeneExon, float, float]], strand: str,
-                  span: int) -> bool:
+                  span: int, y_base: float = 0.0) -> bool:
     """Join one gene's boxes and mark its direction in the introns.
 
     The connector runs from the first box's left edge to the last one's right
@@ -1158,20 +1249,20 @@ def _draw_introns(ax, boxes: Sequence[Tuple[GeneExon, float, float]], strand: st
     rather than the gene. A gap is only used when it can hold an arrow clear of
     the widened boxes on both sides. The boxes are sorted here, so a gene whose
     rows arrive out of order still connects its outer edges. Returns False when
-    no arrowhead was placed, so the caller can put the direction on the label
-    instead of losing it.
+    no arrowhead was placed, so the caller can point the gene's own box instead
+    of losing the direction.
     """
     boxes = sorted(boxes, key=lambda box: box[1])
     step = span * INTRON_ARROW_STEP
     margin = span * INTRON_ARROW_MARGIN
-    half_width = span * INTRON_ARROW_HALF_WIDTH
     facing = 1.0 if strand == "+" else -1.0
 
     # Kept just under the baseline: a lighter line drawn over it would hollow out
     # the dark axis along the gene and read as a printing artefact, while the
     # baseline already connects the exons the way this line is meant to.
     ax.plot([boxes[0][1] - boxes[0][2] / 2.0, boxes[-1][1] + boxes[-1][2] / 2.0],
-            [0.0, 0.0], color=COLOUR_MUTED, lw=0.8, solid_capstyle="butt", zorder=1.9)
+            [y_base, y_base], color=COLOUR_MUTED, lw=0.8, solid_capstyle="butt",
+            zorder=1.9)
 
     xs: List[float] = []
     ys: List[float] = []
@@ -1183,12 +1274,14 @@ def _draw_introns(ax, boxes: Sequence[Tuple[GeneExon, float, float]], strand: st
         count = max(1, int((gap_end - gap_start) // step))
         first = (gap_start + gap_end) / 2.0 - step * (count - 1) / 2.0
         for index in range(count):
+            # A NaN pair starts a new stroke run, so each arrowhead is its own
+            # polyline instead of being joined to its neighbour by a stray line.
             tip = first + step * index
-            # tail above, tip on the line, tail below: one chevron, one stroke run
-            xs.extend([np.nan, tip - facing * half_width, tip,
-                       tip - facing * half_width])
-            ys.extend([np.nan, INTRON_ARROW_HALF_HEIGHT, 0.0,
-                       -INTRON_ARROW_HALF_HEIGHT])
+            xs.append(np.nan)
+            ys.append(np.nan)
+            arrow_x, arrow_y = _chevron(tip, facing, span, y_base)
+            xs.extend(arrow_x)
+            ys.extend(arrow_y)
     if not xs:
         return False
     ax.plot(xs, ys, color=COLOUR_TEXT, lw=0.9, solid_capstyle="butt",
@@ -1196,11 +1289,53 @@ def _draw_introns(ax, boxes: Sequence[Tuple[GeneExon, float, float]], strand: st
     return True
 
 
-def _gene_groups(
-        boxes: Sequence[Tuple[GeneExon, float, float]]) -> Dict[str, List[int]]:
-    """The box indexes of every named gene, in the order the boxes were given."""
+def _arrow_nose(width: float, span: int) -> float:
+    """How much of a box an arrow's nose takes.
+
+    A fixed share of the plotted span, so every gene ends in the same length of
+    nose whatever its own length, and a wide gene does not trail a long spike.
+    Capped at less than half the box, so one widened to stay legible at this
+    zoom still has a body to point from.
+    """
+    return min(span * 0.02, width * 0.45)
+
+
+def _add_exon_box(ax, centre: float, width: float, y_base: float,
+                  facing: float = 0.0, span: int = 0) -> None:
+    """One exon box; the box that carries the direction is an arrow instead.
+
+    A gene with no intron to hold an arrowhead -- a single exon, or introns too
+    narrow at this zoom -- points its own box the way the transcript runs, the
+    way a LocusZoom gene glyph does, rather than pinning a chevron on top of the
+    box: the shape says it, so nothing is added to the picture. `facing` is +1
+    when the 3' end is on the right, -1 when it is on the left, 0 for a plain
+    rectangle. The nose stops at the box's own edge, so the arrow reaches no
+    further into its neighbour than the box already did.
+    """
+    height = 0.32
+    bottom, top = y_base - height / 2.0, y_base + height / 2.0
+    if not facing:
+        ax.add_patch(Rectangle((centre - width / 2.0, bottom), width, height,
+                               facecolor=COLOUR_MUTED, edgecolor="none", zorder=3))
+        return
+    half = width / 2.0
+    nose = _arrow_nose(width, span)
+    if facing > 0:
+        tip, shoulder, back = centre + half, centre + half - nose, centre - half
+        vertices = [(back, bottom), (shoulder, bottom), (tip, y_base),
+                    (shoulder, top), (back, top)]
+    else:
+        tip, shoulder, back = centre - half, centre - half + nose, centre + half
+        vertices = [(tip, y_base), (shoulder, top), (back, top),
+                    (back, bottom), (shoulder, bottom)]
+    ax.add_patch(Polygon(vertices, closed=True, facecolor=COLOUR_MUTED,
+                         edgecolor="none", zorder=3))
+
+
+def _gene_groups(exons: Sequence[GeneExon]) -> Dict[str, List[int]]:
+    """The indexes of every named gene's exons, in the order they were given."""
     groups: Dict[str, List[int]] = {}
-    for index, (exon, _, _) in enumerate(boxes):
+    for index, exon in enumerate(exons):
         if exon.gene:
             groups.setdefault(exon.gene, []).append(index)
     return groups
@@ -1224,61 +1359,126 @@ def _group_strand(group: Sequence[GeneExon]) -> str:
     return strands[0]
 
 
-def _transcript_marks(ax, boxes: Sequence[Tuple[GeneExon, float, float]],
-                      span: int) -> Dict[str, str]:
-    """Draw the intron line and arrows of every gene; return the label marks.
+@dataclass
+class GeneTrack:
+    """One named gene and the track row the packing put it on."""
 
-    A gene that cannot carry an intron arrow -- one single exon, or introns too
-    narrow at this zoom -- gets the direction on its label instead, so the
-    reading direction is never silently dropped. The returned mapping is {gene:
-    glyph} for those labels; a BED without a strand asks for neither the arrows
-    nor the marks and gets an empty mapping. Rows are grouped by gene name alone:
-    a row that lost its strand cell still belongs to the same gene.
+    name: str
+    start: int
+    end: int
+    strand: str
+    exons: List[int]       # indexes into the exon sequence the panel was given
+    row: int = 0
+
+
+def gene_tracks(exons: Sequence[GeneExon], region_start: int,
+                region_end: int) -> List[GeneTrack]:
+    """Pack every named gene into the first track row it does not overlap.
+
+    Track rows are the LocusZoom answer to a dense locus: two genes sharing one
+    baseline run their boxes, arrows and names into each other, and the reader
+    can no longer tell where one gene ends. Units are sorted by their left edge
+    and a row is reused only when the gene's own BED start lies past the end of
+    the last unit already on it, so two genes share a row exactly when their BED
+    intervals do not overlap -- and the gap between them is the one the file
+    gives, because each gene draws only across its own start..end. Rows are
+    numbered from 0, top first; the caller reads the count off max(row) + 1.
+
+    An exon whose fourth BED cell names no gene stays off the packing and is
+    drawn on row 0, which is what a plain 3- or 4-column BED has always looked
+    like. A cell that only numbers a box (E1, exon_3) does become a unit -- the
+    row keeps its own label and its own strand mark -- but it is pinned to row 0
+    instead of being packed, so the exons of one numbered gene do not end up on
+    three separate baselines.
     """
-    marks: Dict[str, str] = {}
-    for gene, members in _gene_groups(boxes).items():
-        strand = _group_strand([boxes[index][0] for index in members])
-        if not strand:
+    units: List[GeneTrack] = []
+    for name, members in _gene_groups(exons).items():
+        group = [exons[index] for index in members]
+        units.append(GeneTrack(name=name,
+                               start=min(exon.start for exon in group),
+                               end=max(exon.end for exon in group),
+                               strand=_group_strand(group),
+                               exons=list(members)))
+
+    packed = sorted((unit for unit in units if not _is_exon_label(unit.name)),
+                    key=lambda track: (track.start, track.end, track.name))
+    row_ends: List[float] = []
+    for track in packed:
+        row = next((index for index, end in enumerate(row_ends)
+                    if track.start > end), None)
+        if row is None:
+            row = len(row_ends)
+            row_ends.append(track.end)
+        else:
+            row_ends[row] = track.end
+        track.row = row
+    return sorted(units, key=lambda track: (track.row, track.start, track.end, track.name))
+
+
+def _draw_transcript_arrows(ax, boxes: Sequence[Tuple[GeneExon, float, float]],
+                            span: int, tracks: Sequence[GeneTrack],
+                            track_pitch: float) -> Dict[int, float]:
+    """Mark which way every gene is read, on the gene's own line.
+
+    A multi-exon gene puts a chevron in each intron wide enough to hold one.
+    Returns the boxes that have to point the way themselves, as {exon index:
+    +1 right / -1 left}, for a gene no intron can carry an arrow for: one exon,
+    or introns too narrow at this zoom. Such a gene tapers the exon its
+    transcript ends in into an arrow (see _add_exon_box) instead of taking a mark
+    on top of its box, so the direction stays on the gene's line without adding
+    anything to it. The name is never touched, so a reader is not left wondering
+    why one label carries a glyph and its neighbour's does not. A BED without a
+    strand asks for neither and gets nothing drawn: the file simply does not say
+    which way the gene runs. Each gene works on its own track row, and its strand
+    is the one gene_tracks settled on, so a row that lost its strand cell still
+    belongs to the same gene.
+    """
+    tapered: Dict[int, float] = {}
+    for track in tracks:
+        if not track.strand:
             # No fifth column, or a cell that is not '+' / '-': nothing to draw.
             continue
-        if len(members) > 1 and _draw_introns(ax, [boxes[index] for index in members],
-                                              strand, span):
+        members = [boxes[index] for index in track.exons]
+        y_base = -track.row * track_pitch
+        if len(members) > 1 and _draw_introns(ax, members, track.strand, span, y_base):
             continue
-        marks[gene] = LABEL_GLYPH[strand]
-    return marks
+        facing = 1.0 if track.strand == "+" else -1.0
+        # The transcript ends in its most downstream exon, so that is the box
+        # that becomes the arrow: rightmost for '+', leftmost for '-'.
+        tapered[max(track.exons, key=lambda index: boxes[index][1] * facing)] = facing
+    return tapered
 
 
 def _gene_labels(boxes: Sequence[Tuple[GeneExon, float, float]],
-                 marks: Dict[str, str]) -> List[Tuple[float, str]]:
-    """Every label panel a prints, as (anchor, text) in genome order.
+                 tracks: Sequence[GeneTrack],
+                 track_pitch: float) -> List[Tuple[float, float, str]]:
+    """Every label panel a prints, as (baseline y, anchor, text) in row order.
 
     A gene's name is anchored to the middle of the gene's own span -- from its
     first exon's left edge to its last one's right edge -- and not to the exon
     that happens to carry the text: the middle exon of a gene can sit a long way
     from the centre of the gene it belongs to (PTEN's fifth exon is 15 kb from
     the centre of PTEN), and the reader looks for the name in the middle of the
-    gene. A row that names no gene keeps its own text over its own box. Rows are
+    gene. The text is the name alone: the direction lives on the gene's line (see
+    _draw_transcript_arrows), so no label carries a glyph. A row that names no
+    gene keeps its own text over its own box, on the first track. Rows are
     grouped by gene name alone, so a row without a strand cell neither splits the
     name nor moves it.
     """
-    labels: List[Tuple[float, str]] = []
+    labels: List[Tuple[float, float, str]] = []
     for exon, centre, _ in boxes:
         if not exon.gene and exon.label != LABEL_HIDDEN:
-            labels.append((centre, exon.label))
+            labels.append((0.0, centre, exon.label))
 
-    for gene, members in _gene_groups(boxes).items():
-        group = [boxes[index][0] for index in members]
+    for track in tracks:
+        group = [boxes[index][0] for index in track.exons]
         # The text lives on the one exon that kept it (the middle one); a gene
         # whose rows were all hidden still names itself.
-        text = next((exon.label for exon in group if exon.label != LABEL_HIDDEN),
-                    gene)
-        mark = marks.get(gene)
-        if mark is not None:
-            # The glyph already encodes the strand it was drawn for.
-            text = f"{mark} {text}" if mark == LABEL_GLYPH["-"] else f"{text} {mark}"
-        labels.append(((min(exon.start for exon in group) + max(exon.end for exon in group))
-                       / 2.0, text))
-    labels.sort(key=lambda item: item[0])
+        text = next((exon.label for exon in group if exon.label != LABEL_HIDDEN), track.name)
+        labels.append((-track.row * track_pitch,
+                       (min(exon.start for exon in group)
+                        + max(exon.end for exon in group)) / 2.0, text))
+    labels.sort(key=lambda item: (item[0], item[1]))
     return labels
 
 
@@ -1287,44 +1487,98 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
                 scale: Tuple[float, str, int],
                 recomb_positions: Optional[np.ndarray] = None,
                 recomb_rates: Optional[np.ndarray] = None,
-                recomb_ymax: Optional[float] = None) -> None:
-    """Panel a: optional gene model with tag-variant positions."""
-    ax.hlines(0.0, region_start, region_end, color=COLOUR_TEXT, lw=1.6, zorder=2)
+                recomb_ymax: Optional[float] = None,
+                tracks: Optional[Sequence[GeneTrack]] = None,
+                track_pitch: float = GENE_TRACK_PITCH) -> None:
+    """Panel a: a LocusZoom-style gene track over the tag-variant positions.
 
+    Genes whose BED spans overlap are stacked on baselines of their own (see
+    gene_tracks): every gene draws its baseline, exon boxes, intron arrows and
+    name across its own start..end only, on the row the packing gave it, so two
+    neighbours that do share a row are kept apart by the gap their intervals
+    leave instead of a rule joining them. A gene with no intron to mark its
+    direction points its own box the way the transcript runs instead of taking a
+    chevron on top of the box, so the shape says it and nothing is added to the
+    picture; the rule under such a gene stops at the shoulder of that nose, where
+    the stroke would otherwise show past the tip. The tag-variant stems stand on
+    their own fixed rule above every row, where the single-row panel has always
+    drawn them.
+    The caller passes the tracks it already packed, because the row count is what
+    sizes the page; without them they are packed here.
+    """
+    tracks = (gene_tracks(exons, region_start, region_end) if tracks is None
+              else list(tracks))
+    n_tracks = max((track.row for track in tracks), default=-1) + 1
+    lowest = -max(0, n_tracks - 1) * track_pitch
+
+    named = [track for track in tracks if not _is_exon_label(track.name)]
     labelled = False
+    span = region_end - region_start + 1
+    # Short exons are invisible at 100-kb scale, so each box is widened around
+    # its true centre to stay legible in the schematic.
+    min_width = max(span * 0.006, 1.0)
+    boxes = [(exon, (exon.start + exon.end) / 2.0,
+              max(exon.end - exon.start + 1, min_width)) for exon in exons]
+    # The direction is settled before the rules: a box that points the way is at
+    # its narrowest exactly where the rule ends.
+    tapered = (_draw_transcript_arrows(ax, boxes, span, tracks, track_pitch)
+               if boxes else {})
+
+    if named:
+        # One rule per gene, over its own interval, so the ground between two
+        # genes on one row stays bare and each start and end reads as itself. The
+        # end that carries an arrow stops at the shoulder of its nose, because
+        # past that the box is only a hair wider than the rule and the rest of
+        # the stroke would show as a dark stub beside the tip.
+        spans = []
+        for track in tracks:
+            left, right = float(track.start), float(track.end)
+            for index in track.exons:
+                facing = tapered.get(index, 0.0)
+                if not facing:
+                    continue
+                _, centre, width = boxes[index]
+                nose = _arrow_nose(width, span)
+                if facing > 0:
+                    right = min(right, centre + width / 2.0 - nose)
+                else:
+                    left = max(left, centre - width / 2.0 + nose)
+            spans.append((-track.row * track_pitch, left, right))
+    else:
+        # No gene in the window, or a BED that only numbers its boxes (E1, E2,
+        # ...) and describes one gene: keep the one rule the panel has always
+        # drawn rather than cutting it into anonymous fragments.
+        spans = [(0.0, region_start, region_end)]
+    for y_base, x0, x1 in spans:
+        # butt caps, like every other stroke here, so no cap can poke out.
+        ax.hlines(y_base, x0, x1, color=COLOUR_TEXT, lw=1.6, zorder=2,
+                  capstyle="butt")
+
     if exons:
-        span = region_end - region_start + 1
-        # Short exons are invisible at 100-kb scale, so each box is widened around
-        # its true centre to stay legible in the schematic.
-        min_width = max(span * 0.006, 1.0)
-        # Labels share one baseline; labels closer together than one label width
-        # are nudged sideways and tied back to their anchor with a short leader.
+        # Labels share one baseline per track row; labels closer together than one
+        # label width are nudged sideways and tied back with a short leader.
         min_gap = span * 0.022
-        boxes = [(exon, (exon.start + exon.end) / 2.0,
-                  max(exon.end - exon.start + 1, min_width)) for exon in exons]
-        marks = _transcript_marks(ax, boxes, span)
-        labels = _gene_labels(boxes, marks)
-        for _, centre, width in boxes:
-            ax.add_patch(Rectangle((centre - width / 2.0, -0.16), width, 0.32,
-                                   facecolor=COLOUR_MUTED, edgecolor="none", zorder=3))
+        labels = _gene_labels(boxes, tracks, track_pitch)
+        row_of = {index: track.row for track in tracks for index in track.exons}
+        for index, (_, centre, width) in enumerate(boxes):
+            y_base = -row_of.get(index, 0) * track_pitch
+            _add_exon_box(ax, centre, width, y_base, tapered.get(index, 0.0), span)
         previous_x: Optional[float] = None
-        for anchor, text in labels:
+        previous_y: Optional[float] = None
+        for y_base, anchor, text in labels:
+            if previous_y is None or y_base != previous_y:
+                # The sideways nudge is per row: two rows are already apart in y.
+                previous_x = None
             label_x = anchor if previous_x is None else max(anchor, previous_x + min_gap)
             if abs(label_x - anchor) > 1.0:
-                ax.plot([anchor, label_x], [-0.18, -0.27], color=COLOUR_MUTED,
-                        lw=0.5, solid_capstyle="butt", clip_on=False, zorder=2)
-            ax.text(label_x, -0.30, text, ha="center", va="top", fontsize=5.8,
+                ax.plot([anchor, label_x], [y_base - 0.18, y_base - 0.27],
+                        color=COLOUR_MUTED, lw=0.5, solid_capstyle="butt",
+                        clip_on=False, zorder=2)
+            ax.text(label_x, y_base - 0.30, text, ha="center", va="top", fontsize=5.8,
                     color=COLOUR_MUTED)
             previous_x = label_x
+            previous_y = y_base
         labelled = bool(labels)
-
-    positions = np.asarray([info.pos for info in tag_infos], dtype=np.float64)
-    if positions.size:
-        tag_span = int(positions.max() - positions.min() + 1)
-        ax.vlines(positions, 0.22, 0.96, color=COLOUR_ACCENT, lw=1.0, zorder=2)
-        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT, edgecolors="none", zorder=3)
-        ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {tag_span:,} bp)",
-                color=COLOUR_ACCENT, fontsize=6.5, ha="left", va="bottom")
 
     # Keep the original 500-bp breathing room at 100-kb scale, but shrink it on
     # narrow blocks where it would otherwise dominate the plotted interval.
@@ -1333,12 +1587,29 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     # The negative space exists for the labels; with no label to print (no gene
     # model, or only boxes) there is nothing to reserve -- but the bottom still
     # has to stay below the boxes' own edge (-0.16), or the lower half of every
-    # box is clipped away.
+    # box is clipped away. Every extra track row adds its pitch on top of that.
     if labelled:
-        bottom = -0.62
+        bottom = lowest + PANEL_A_SINGLE_BOTTOM
+    elif exons:
+        # Boxes but no name under them: the band only has to clear the boxes of
+        # the last track, which is at lowest.
+        bottom = lowest - 0.20
     else:
-        bottom = -0.20 if exons else -0.05
-    ax.set_ylim(bottom, 1.18)
+        bottom = -0.05
+
+    positions = np.asarray([info.pos for info in tag_infos], dtype=np.float64)
+    if positions.size:
+        tag_span = int(positions.max() - positions.min() + 1)
+        # One fixed foot whatever the track count: the lollipop belongs to the
+        # top of the panel and must not run down behind the gene rows. The rule
+        # under it is what the stems stand on.
+        ax.hlines(TAG_STEM_BOTTOM, region_start, region_end, color=COLOUR_TEXT, lw=0.8, zorder=2)
+        ax.vlines(positions, TAG_STEM_BOTTOM, 0.96, color=COLOUR_ACCENT, lw=1.0, zorder=2)
+        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT, edgecolors="none", zorder=3)
+        ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {tag_span:,} bp)",
+                color=COLOUR_ACCENT, fontsize=6.5, ha="left", va="bottom")
+
+    ax.set_ylim(bottom, PANEL_A_TOP)
     ax.set_yticks([])
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
@@ -1552,6 +1823,61 @@ def _panel_frequency(ax, n_ref: Optional[int], n_nipt: Optional[int],
         ax.spines[side].set_visible(False)
 
 
+@dataclass
+class OverviewGeometry:
+    """Page height and gridspec numbers for a panel a of n_tracks rows.
+
+    height_ratios are in inches of the usable column rather than in the 1.05 :
+    2.35 proportions the page is described by, so height_ratios[1] reads
+    straight off as the height panels b and c are drawn at.
+    """
+
+    figure_height: float
+    height_ratios: Tuple[float, float]
+    hspace: float
+    track_pitch: float
+
+
+def overview_geometry(n_tracks: int) -> OverviewGeometry:
+    """Grow the page by one gene track row without touching panels b and c.
+
+    Panel b is square only because 4.4 in leaves the lower gridspec row 1.837 in
+    tall, so that row and the gap above it are held at their one-row size and
+    the extra height goes to panel a alone. hspace is recomputed from the fixed
+    gap because matplotlib measures it as a fraction of the mean row height, and
+    leaving it alone would quietly steal height from panels b and c as the page
+    grows. The track pitch is in panel units, so it is converted at the scale a
+    single-gene model has always been drawn at: that is what the page pays for
+    one more row, and paying exactly that is what keeps the exon boxes, arrows
+    and labels of every row the size they have at a single row.
+    """
+    usable = (plt.rcParams["figure.subplot.top"]
+              - plt.rcParams["figure.subplot.bottom"])
+    upper_ratio, lower_ratio = PLOT_ROW_RATIOS
+    space = PLOT_BASE_HEIGHT_IN * usable
+    rows = space / (1.0 + PLOT_BASE_HSPACE / 2.0)
+    upper = rows * upper_ratio / (upper_ratio + lower_ratio)
+    lower = rows * lower_ratio / (upper_ratio + lower_ratio)
+    gap = space - rows
+    pitch = GENE_TRACK_PITCH
+    # What one track row comes to on the page at the one-row scale. The page
+    # grows by exactly this much per row, and panel a's data range grows by
+    # exactly one pitch, so the inches-per-unit ratio is unchanged and the rows
+    # are drawn at the size a single gene always had.
+    row_height = pitch * upper / (PANEL_A_TOP - PANEL_A_SINGLE_BOTTOM)
+    total = upper + lower + gap + max(0, n_tracks - 1) * row_height
+    if total > PLOT_MAX_HEIGHT_IN * usable:
+        total = PLOT_MAX_HEIGHT_IN * usable
+        warn(f"{n_tracks} gene track rows do not fit under "
+             f"{PLOT_MAX_HEIGHT_IN:g} in; panel a is squeezed to keep the page "
+             f"within the two-column limit.")
+    upper = total - lower - gap
+    return OverviewGeometry(figure_height=total / usable,
+                            height_ratios=(upper, lower),
+                            hspace=2.0 * gap / (upper + lower),
+                            track_pitch=pitch)
+
+
 def plot_block_overview(path: Path, tag_infos: Sequence[TagVariant],
                         tag_r2: Optional[np.ndarray], n_ref: Optional[int],
                         n_nipt: Optional[int],
@@ -1572,21 +1898,29 @@ def plot_block_overview(path: Path, tag_infos: Sequence[TagVariant],
         "pdf.fonttype": 42,
         "savefig.dpi": 300,
     })
-    # Double-column width for Nature Portfolio journals: 183 mm. The height is
-    # set so panel b's heatmap axes stay square once the colorbar has taken its
-    # share of the cell; hspace keeps panel a close to b/c below it and the wide
-    # c column keeps the three-line tick labels of panel c from touching.
-    figure = plt.figure(figsize=(8.0, 4.4))
-    grid = figure.add_gridspec(2, 2, height_ratios=(1.05, 2.35),
+    # Double-column width for Nature Portfolio journals: 183 mm. The height comes
+    # from the gene tracks: one row is what a single gene model has always been
+    # drawn at, and each extra track row buys one row period of page height
+    # (about 0.3 in, 8 mm) while panels b and c keep the size that makes the
+    # heatmap square.
+    tracks = gene_tracks(exons, region_start, region_end)
+    n_tracks = max((track.row for track in tracks), default=-1) + 1
+    geometry = overview_geometry(n_tracks)
+    if n_tracks > 1:
+        log(f"Panel a: {n_tracks} gene track rows, page grown to "
+            f"{geometry.figure_height:.2f} in.")
+    figure = plt.figure(figsize=(8.0, geometry.figure_height))
+    grid = figure.add_gridspec(2, 2, height_ratios=geometry.height_ratios,
                                width_ratios=(1.0, 1.44),
-                               hspace=0.55, wspace=0.55)
+                               hspace=geometry.hspace, wspace=0.55)
     ax_a = figure.add_subplot(grid[0, :])
     ax_b = figure.add_subplot(grid[1, 0])
     ax_c = figure.add_subplot(grid[1, 1])
 
     scale = position_axis(region_end - region_start + 1)
     _panel_gene(ax_a, tag_infos, exons, region_start, region_end, chrom, scale,
-                recomb_positions, recomb_rates, recomb_ymax)
+                recomb_positions, recomb_rates, recomb_ymax,
+                tracks=tracks, track_pitch=geometry.track_pitch)
     _panel_ld(ax_b, tag_infos, tag_r2, cmap, blank_reason, scale)
     _panel_frequency(ax_c, n_ref, n_nipt, ref_values, nipt_values, pops,
                      pop_values, pop_samples, fst_tag)
