@@ -27,6 +27,16 @@ own rows, its own span, and its own gene model and map slice out of them. A
 single block keeps the plain output prefix; several blocks insert their id
 (<prefix>.Block_01.LD_FST.pdf) so that one block cannot overwrite the next.
 
+Without --block-id a merged table asks for no block in particular, and no block
+is what the page gets: panels b and c describe one tag set's LD matrix and
+allele frequencies, and the union of every block has neither. Such a run draws
+panel a alone -- all of the file's tag variants over --region when it is given,
+otherwise over the span of those tags -- with --gene-model and --recomb-map as
+usual, and prints no panel letter, because a page holding one panel is not panel
+'a' of anything. --ref-vcf and --fst-tsv only feed panels b and c, so they are
+not read in that mode. A table without a block_id column is already one tag set
+and keeps the three-panel page.
+
 Only panel b needs the reference panel, and it is read with a single indexed
 vcf.fetch() over the block span, so the cost does not grow with the rest of the
 VCF. Without --ref-vcf the LD panel is left blank and said so, rather than
@@ -96,7 +106,9 @@ Outputs (prefixed by -o/--out-prefix):
   .FST_Comparison.pdf   cross-population FST (only with --fst-tsv)
 
 With several blocks the same two files are written per block, with the block id
-inserted before the suffix: <prefix>.Block_01.LD_FST.pdf and so on.
+inserted before the suffix: <prefix>.Block_01.LD_FST.pdf and so on. A merged
+table drawn without --block-id keeps the suffix it has always had, but that page
+holds panel a alone, and no FST comparison is written.
 
 
 --ref-vcf ──► load_block_r2()  ──► r2 (K×K)
@@ -130,6 +142,15 @@ python3 plot_haplotype_region.py \
     --recomb-map chr10.b38.gmap.gz \
     --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
     -o plots/study
+
+# The region page of a merged table: no block named, so panel a alone over every
+# tag variant of the file (panels b and c belong to a block and are not drawn)
+python3 plot_haplotype_region.py \
+    --tag-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.all_haplotype_tag_variants.tsv \
+    --region chr10:87863625-87971930 \
+    --gene-model pten_locus_exons.bed \
+    --recomb-map chr10.b38.gmap.gz \
+    -o plots/chr10_region
 """
 
 import argparse
@@ -331,21 +352,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--block-id", default=None,
                         help="Block to draw when --tag-tsv has a block_id column, as one "
                              "name (Block_02), a comma-separated list "
-                             "(Block_01,Block_02) or 'all' for every block of the table; "
-                             "the first block is used when omitted. Several blocks append "
+                             "(Block_01,Block_02) or 'all' for every block of the table. "
+                             "Omitting it draws no block at all: the run then writes "
+                             "panel a alone, over every tag variant of the file, and "
+                             "panels b and c are not drawn. Several blocks append "
                              "their id to --out-prefix so the pages do not overwrite "
                              "each other.")
     parser.add_argument("--ref-vcf", type=Path, default=None,
                         help="Phased reference panel used to recompute the block's "
-                             "pairwise LD r2 (fetched over the block span only).")
+                             "pairwise LD r2 (fetched over the block span only). Only "
+                             "panel b reads it, so a run without --block-id does not.")
     parser.add_argument("--fst-tsv", type=Path, default=None,
                         help=".fst_summary.tsv; supplies the tag-set FST in panel c "
                              "and enables the FST comparison. With --all-blocks its "
-                             "leading block_id selects the plotted block's tag rows.")
+                             "leading block_id selects the plotted block's tag rows. "
+                             "Only panels c and the comparison read it, so a run "
+                             "without --block-id does not.")
     parser.add_argument("--region", default=None,
                         help="Interval of panel a as chr:start-end (1-based "
                              "inclusive); it also sets the --gene-model trimming. The "
-                             "contig must match --tag-tsv. Default: the block's tag span.")
+                             "contig must match --tag-tsv. Default: the tag span of "
+                             "what is drawn -- one block's rows, or every tag variant "
+                             "of the file when no --block-id is given.")
     parser.add_argument("--gene-model", type=Path, default=None,
                         help="Exon BED (0-based half-open) drawn in panel a. Its "
                              "fourth column labels each exon: '.' keeps the box but "
@@ -469,9 +497,12 @@ def select_blocks(table: TagTable, block_id: Optional[str]
     """Rows of every requested block, still in the order they were asked for.
 
     --block-id takes one name, a comma-separated list, or 'all' for every block of
-    the table. A table without a block_id column keeps behaving as it did before
-    the list was accepted: without --block-id its single tag set is the one block,
-    and naming a block stays an error.
+    the table. A table with a block_id column and no --block-id names no block, so
+    every row comes back as one unnamed tag set: the caller draws that as the
+    region panel rather than silently picking a block the user never asked for.
+    A table without a block_id column keeps behaving as it did before the list was
+    accepted: its single tag set is the whole table, and naming a block stays an
+    error.
     """
     requested = parse_block_ids(block_id)
     if "block_id" not in table.index:
@@ -486,10 +517,7 @@ def select_blocks(table: TagTable, block_id: Optional[str]
         sys.exit(f"[ERROR] {table.path} has a block_id column but every value is "
                  f"empty; cannot pick a block")
     if not requested:
-        first = available[0]
-        warn(f"No --block-id given; drawing the first block '{first}'. Available: "
-             f"{', '.join(available)}.")
-        requested = [first]
+        return [(None, table.rows)]
     # 'all' is the whole-table shorthand; a block literally named 'all' is still
     # drawn because the expansion is a superset of any single name.
     if any(value.lower() == "all" for value in requested):
@@ -526,13 +554,21 @@ def _to_int(text: Optional[str], where: str) -> Optional[int]:
     return int(round(number))
 
 
-def build_tag_variants(table: TagTable,
-                       rows: Sequence[Tuple[int, List[str]]]) -> Tuple[List[TagVariant], str, int, int]:
-    """Convert one block into TagVariant objects sorted by position."""
+def build_tag_variants(table: TagTable, rows: Sequence[Tuple[int, List[str]]],
+                       allow_repeats: bool = False
+                       ) -> Tuple[List[TagVariant], str, int, int]:
+    """Convert one tag set into TagVariant objects sorted by position.
+
+    A single block is a closed set, so a variant repeated inside it is a broken
+    file and stops the run. The union of every block is not: two neighbouring
+    blocks may legitimately share a boundary variant, so allow_repeats keeps the
+    first row and counts the rest instead of exiting.
+    """
     pop_columns = [table.header[position][3:] for position, name in enumerate(table.names)
                    if name.startswith("af_") and len(table.header[position]) > 3]
     tags: List[TagVariant] = []
     seen: Dict[VariantKey, int] = {}
+    repeats = 0
     chrom: Optional[str] = None
     for line_number, row in rows:
         values = dict(zip(table.names, row))
@@ -553,6 +589,9 @@ def build_tag_variants(table: TagTable,
             sys.exit(f"[ERROR] {where}: block mixes contigs '{chrom}' and '{row_chrom}'")
         key = (row_chrom.lower(), pos, ref, alt)
         if key in seen:
+            if allow_repeats:
+                repeats += 1
+                continue
             sys.exit(f"[ERROR] {where}: duplicate variant {row_chrom}:{pos}:{ref}:{alt} "
                      f"(first seen on line {seen[key]})")
         seen[key] = line_number
@@ -569,6 +608,9 @@ def build_tag_variants(table: TagTable,
         ))
     if chrom is None:
         sys.exit(f"[ERROR] Block has no tag variants in {table.path}")
+    if repeats:
+        warn(f"{table.path}: {repeats} tag variant(s) appear in more than one block; "
+             f"each position is drawn once.")
     tags.sort(key=lambda tag: (tag.pos, tag.ref, tag.alt))
     return tags, chrom, tags[0].pos, tags[-1].pos
 
@@ -1867,7 +1909,9 @@ class OverviewGeometry:
 
     height_ratios are in inches of the usable column rather than in the 1.05 :
     2.35 proportions the page is described by, so height_ratios[1] reads
-    straight off as the height panels b and c are drawn at.
+    straight off as the height panels b and c are drawn at, and height_ratios[0]
+    as the band a page of panel a alone is: one panel pays for its own rows and
+    nothing else.
     """
 
     figure_height: float
@@ -1914,6 +1958,57 @@ def overview_geometry(n_tracks: int) -> OverviewGeometry:
                             height_ratios=(upper, lower),
                             hspace=2.0 * gap / (upper + lower),
                             track_pitch=pitch)
+
+
+def plot_region_panel(path: Path, tag_infos: Sequence[TagVariant],
+                      region_start: int, region_end: int, chrom: str,
+                      exons: Sequence[GeneExon],
+                      recomb_positions: Optional[np.ndarray] = None,
+                      recomb_rates: Optional[np.ndarray] = None,
+                      recomb_ymax: Optional[float] = None) -> None:
+    """Panel a alone: every tag variant of the file over one interval.
+
+    A tag table drawn without --block-id names no haplotype block, and panels b
+    and c belong to one: the LD matrix and the allele frequencies describe a
+    single tag set, which a union of every block is not. What is left is the
+    region around the tags -- their positions, the gene model sliced to the
+    plotted interval and the optional recombination track -- so this page is one
+    panel and carries no panel letter: a lone 'a' would only send the reader
+    looking for the neighbours it does not have.
+
+    The rows are paid for exactly as on the three-panel page (see
+    overview_geometry), so an exon box, an arrowhead and a gene name come out at
+    the size they have always had and the two pages can be printed side by side.
+    """
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 7,
+        "axes.linewidth": 0.8,
+        "pdf.fonttype": 42,
+        "savefig.dpi": 300,
+    })
+    tracks = gene_tracks(exons, region_start, region_end)
+    n_tracks = max((track.row for track in tracks), default=-1) + 1
+    geometry = overview_geometry(n_tracks)
+    usable = (plt.rcParams["figure.subplot.top"]
+              - plt.rcParams["figure.subplot.bottom"])
+    # height_ratios[0] is already the band a panel a of this many rows gets on
+    # the three-panel page, so this page is that band and nothing else: one row
+    # keeps the size it has always been drawn at, and every extra row has already
+    # bought its own row period there.
+    height = geometry.height_ratios[0]
+    if n_tracks > 1:
+        log(f"Panel a: {n_tracks} gene track rows, page grown to {height / usable:.2f} in.")
+
+    figure = plt.figure(figsize=(8.0, height / usable))
+    ax_a = figure.add_subplot(111)
+    scale = position_axis(region_end - region_start + 1)
+    _panel_gene(ax_a, tag_infos, exons, region_start, region_end, chrom, scale,
+                recomb_positions, recomb_rates, recomb_ymax,
+                tracks=tracks, track_pitch=geometry.track_pitch)
+
+    figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
+    plt.close(figure)
 
 
 def plot_block_overview(path: Path, tag_infos: Sequence[TagVariant],
@@ -2213,10 +2308,23 @@ def main() -> None:
     cmap_name = _resolve_cmap(args.cmap).name
 
     table = read_tag_table(args.tag_tsv)
+    # A merged table without --block-id names no block, and panels b and c belong
+    # to one: the LD matrix and the allele frequencies of a union of blocks would
+    # describe no tag set at all. That run draws panel a alone, over every tag of
+    # the file, and the region spans them unless --region says otherwise. A table
+    # without a block_id column is already one tag set and keeps all three panels.
+    region_only = args.block_id is None and "block_id" in table.index
     selected = select_blocks(table, args.block_id)
+    if region_only:
+        log(f"No --block-id given: drawing panel a only, over every tag variant of "
+            f"{args.tag_tsv}.")
+        if args.ref_vcf is not None or args.fst_tsv is not None:
+            warn("No --block-id given: panels b and c are not drawn, so --ref-vcf "
+                 "and --fst-tsv are not read.")
     # Both tables describe the whole run, so they are read once; every block then
     # takes its own rows out of them instead of re-parsing the files.
-    fst_rows = load_fst_table(args.fst_tsv) if args.fst_tsv is not None else []
+    fst_rows = (load_fst_table(args.fst_tsv)
+                if args.fst_tsv is not None and not region_only else [])
     block_ids = block_values(table)
     if len(selected) > 1:
         log(f"Drawing {len(selected)} block(s) from {args.tag_tsv}: "
@@ -2239,20 +2347,26 @@ def main() -> None:
     pop_columns = [table.header[position][3:] for position, name in enumerate(table.names)
                    if name.startswith("af_") and len(table.header[position]) > 3]
     pops = _ordered_pops(pop_columns)
-    if not pops:
+    if not pops and not region_only:
         warn("The tag table carries no af_<population> columns; panel c shows only the "
              "reference and NIPT cohorts.")
 
     args.out_prefix.parent.mkdir(parents=True, exist_ok=True)
     for index, (block_id, block_rows) in enumerate(selected):
-        tags, chrom, tag_start, tag_end = build_tag_variants(table, block_rows)
-        title = f"block '{block_id}'" if block_id is not None else "tag set"
-        log(f"{args.tag_tsv}: {title} with {len(tags)} tag variant(s) on "
-            f"{chrom}:{tag_start:,}-{tag_end:,} "
-            f"({tag_end - tag_start + 1:,} bp).")
+        tags, chrom, tag_start, tag_end = build_tag_variants(
+            table, block_rows, allow_repeats=region_only)
+        if region_only:
+            log(f"{args.tag_tsv}: all {len(tags)} tag variant(s) of "
+                f"{len(block_ids)} block(s) on {chrom}:{tag_start:,}-{tag_end:,} "
+                f"({tag_end - tag_start + 1:,} bp).")
+        else:
+            title = f"block '{block_id}'" if block_id is not None else "tag set"
+            log(f"{args.tag_tsv}: {title} with {len(tags)} tag variant(s) on "
+                f"{chrom}:{tag_start:,}-{tag_end:,} "
+                f"({tag_end - tag_start + 1:,} bp).")
 
-        # Panel a spans --region when given, otherwise this block's tag span; panel
-        # b keeps fetching only the tag span either way.
+        # Panel a spans --region when given, otherwise the tag span of what is
+        # being drawn; panel b keeps fetching only that span either way.
         region_start, region_end = tag_start, tag_end
         if args.region is not None:
             region_chrom, region_start, region_end = parse_region(args.region)
@@ -2284,6 +2398,16 @@ def main() -> None:
                 log(f"Recombination: {recomb_positions.size} map point(s) from "
                     f"{args.recomb_map}; mean {mean_rate:.2f} cM/Mb over "
                     f"{chrom}:{region_start:,}-{region_end:,}.")
+
+        if region_only:
+            # No block, so no block overview: panel a alone, then the next (and
+            # only) selected entry -- which never comes, the union is one entry.
+            overview = Path(f"{args.out_prefix}.LD_FST.pdf")
+            plot_region_panel(overview, tags, region_start, region_end, chrom,
+                              exons, recomb_positions, recomb_rates, args.recomb_ymax)
+            log(f"Wrote {overview} (panel a only)")
+            plt.close("all")
+            continue
 
         r2: Optional[np.ndarray] = None
         blank_reason = "LD r² heatmap requires --ref-vcf"
