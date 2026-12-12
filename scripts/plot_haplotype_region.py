@@ -113,6 +113,10 @@ NIPT_LABEL = "NIPT"
 VariantKey = Tuple[str, int, str, str]  # (chrom lower-cased, pos, ref, alt)
 GeneExon = Tuple[int, int, str]         # (1-based inclusive start, end, label)
 
+# A fourth BED column of '.' keeps the exon box but suppresses its label, so a
+# block that spans several genes can name only the genes and not every exon.
+LABEL_HIDDEN = "."
+
 # Colour-blind-safe palette shared with analyze_haplotype_region.py. The hues
 # follow Paul Tol's qualitative schemes (blue / red / green plus a neutral grey)
 # and stay distinguishable under protanopia and deuteranopia; one meaning per
@@ -198,7 +202,10 @@ def parse_args() -> argparse.Namespace:
                              "inclusive); it also sets the --gene-model trimming. The "
                              "contig must match --tag-tsv. Default: the block's tag span.")
     parser.add_argument("--gene-model", type=Path, default=None,
-                        help="Exon BED (0-based half-open) drawn in panel a.")
+                        help="Exon BED (0-based half-open) drawn in panel a. Its "
+                             "fourth column labels each exon; '.' there keeps the "
+                             "box but hides the label, so a multi-gene cluster can "
+                             "name only the genes.")
     parser.add_argument("--recomb-map", type=Path, default=None,
                         help="Genetic map drawn as a cM/Mb track on a right-hand "
                              "axis of panel a. A SHAPEIT5/GLIMPSE2 'pos chr cM' gmap "
@@ -511,7 +518,8 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
     BED is 0-based half-open, so start+1 is the first 1-based base and end is the
     1-based inclusive end. Rows on other contigs are ignored, following the same
     case-insensitive, prefix-preserving contig rule as the tag table. The fourth
-    BED column is used as the exon label; unnamed rows are numbered in file order.
+    BED column is used as the exon label; rows without one are numbered in file
+    order, while a literal '.' keeps the box but hides its label.
     """
     exons: List[GeneExon] = []
     with open(path) as handle:
@@ -540,6 +548,8 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
             clipped_end = min(exon_end, end)
             if clipped_end < clipped_start:
                 continue
+            # A '.' cell is a label in its own right ("box only"), not a missing
+            # one, so it must not be swapped for the file-order number.
             label = fields[3].strip() if len(fields) > 3 and fields[3].strip() else str(len(exons) + 1)
             exons.append((clipped_start, clipped_end, label))
     if not exons:
@@ -959,10 +969,6 @@ def _format_count(value: Optional[int]) -> str:
     return f"{value:,}" if value is not None else "NA"
 
 
-def _format_float(value: float, digits: int) -> str:
-    return f"{value:.{digits}f}" if value is not None and np.isfinite(value) else "NA"
-
-
 def _label_left_edge(ax, renderer):
     """Left edge (display units) of the y-axis label, or None when it has none."""
     if not ax.get_ylabel():
@@ -1015,6 +1021,10 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
             width = max(exon_end - exon_start + 1, min_width)
             ax.add_patch(Rectangle((centre - width / 2.0, -0.16), width, 0.32,
                                    facecolor=COLOUR_MUTED, edgecolor="none", zorder=3))
+            if label == LABEL_HIDDEN:
+                # The box stays, the label takes no room: the next label is
+                # placed as if this exon carried no text at all.
+                continue
             label_x = centre if previous_x is None else max(centre, previous_x + min_gap)
             if abs(label_x - centre) > 1.0:
                 ax.plot([centre, label_x], [-0.18, -0.27], color=COLOUR_MUTED,
@@ -1036,9 +1046,10 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     # narrow blocks where it would otherwise dominate the plotted interval.
     pad = min(500.0, max((region_end - region_start + 1) * 0.02, 1.0))
     ax.set_xlim(region_start - pad, region_end + pad)
-    # Without a gene model there is nothing below the baseline, so drop the
-    # negative space that the exon boxes and their labels would otherwise need.
-    ax.set_ylim(-0.62 if exons else -0.05, 1.18)
+    # The negative space exists for the exon labels; with no label to print (no
+    # gene model, or every exon marked '.') there is nothing to reserve.
+    has_labels = any(exon[2] != LABEL_HIDDEN for exon in exons)
+    ax.set_ylim(-0.62 if has_labels else -0.05, 1.18)
     ax.set_yticks([])
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
