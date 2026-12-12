@@ -50,6 +50,21 @@ plotted interval (trapezoid of the drawn polyline) rather than a plain average
 of the map points, because how densely a map samples an interval has nothing to
 do with the interval being described.
 
+--gene-model takes a plain exon BED: column 4 labels the box and column 5, when
+it reads '+' or '-', gives the transcript strand, so a stock GENCODE/RefSeq
+export (chr, start, end, gene_name, strand) is drawn as it is. The exons of one
+gene are joined by a thin intron line and carry small '>' / '<' arrows in the
+gaps to show which way the transcript runs; a gene with a single exon, or one
+whose introns are too narrow at this zoom, puts the direction on its label
+instead (PTEN →, ← KLLN). Every exon of a named gene keeps its box but the name
+is printed once, in the middle of the gene's own span (first exon to last), so
+a multi-exon gene is not named on every box -- a 4-column file that repeats one
+gene name on every exon is therefore named once too. A '.' still means 'box
+only', a blank label is numbered by rank, and without a fifth column no arrows
+or direction marks are drawn at all. A row that lost its strand cell while its
+gene keeps one is still the same gene: it is drawn with the direction the rest
+of its rows give.
+
 The visual language is copied from analyze_haplotype_region.py: Paul Tol's
 colour-blind-safe blue/red/green palette, 8-pt bold lowercase panel letters
 anchored to the left edge of each y-axis label, open frames (no top/right
@@ -132,11 +147,43 @@ REF_LABEL = "BIGCS"
 NIPT_LABEL = "NIPT"
 
 VariantKey = Tuple[str, int, str, str]  # (chrom lower-cased, pos, ref, alt)
-GeneExon = Tuple[int, int, str]         # (1-based inclusive start, end, label)
+
+
+@dataclass
+class GeneExon:
+    """One --gene-model exon after clipping and label de-duplication.
+
+    start/end are 1-based inclusive. label is the text printed under the box,
+    LABEL_HIDDEN when the box is drawn without one. strand is '+' / '-' / '' as
+    the BED's fifth column gave it, and never guessed. gene names the group the
+    row belongs to and stays '' for a blank, '.' or numbered row -- which is
+    what keeps a numbered BED out of the de-duplication.
+    """
+
+    start: int
+    end: int
+    label: str
+    strand: str = ""
+    gene: str = ""
+
 
 # A fourth BED column of '.' keeps the exon box but suppresses its label, so a
 # block that spans several genes can name only the genes and not every exon.
 LABEL_HIDDEN = "."
+
+# Direction marks for a transcript. A strand is only ever the literal '+' or '-'
+# (anything else reads as unknown), and a gene whose introns cannot carry an
+# arrow prints LABEL_GLYPH on its label instead. The intron arrowhead is drawn as
+# a two-stroke chevron: one arrow every ~4% of the plotted span, kept
+# INTRON_ARROW_MARGIN clear of the (widened) exon boxes on both sides, and sized
+# in span fractions across and in panel units up (an exon box is 0.32) so that it
+# stays legible at any zoom without depending on font metrics.
+STRANDS = ("+", "-")
+LABEL_GLYPH = {"+": "\u2192", "-": "\u2190"}
+INTRON_ARROW_STEP = 0.04
+INTRON_ARROW_MARGIN = 0.006
+INTRON_ARROW_HALF_WIDTH = 0.006
+INTRON_ARROW_HALF_HEIGHT = 0.07
 
 # Colour-blind-safe palette shared with analyze_haplotype_region.py. The hues
 # follow Paul Tol's qualitative schemes (blue / red / green plus a neutral grey)
@@ -228,9 +275,12 @@ def parse_args() -> argparse.Namespace:
                              "contig must match --tag-tsv. Default: the block's tag span.")
     parser.add_argument("--gene-model", type=Path, default=None,
                         help="Exon BED (0-based half-open) drawn in panel a. Its "
-                             "fourth column labels each exon; '.' there keeps the "
-                             "box but hides the label, so a multi-gene cluster can "
-                             "name only the genes. Rows without a label are "
+                             "fourth column labels each exon: '.' keeps the box but "
+                             "hides the label, and a gene name is printed once, in "
+                             "the middle of that gene's span. A fifth column of "
+                             "'+' or '-' is the transcript strand and adds '>' / "
+                             "'<' arrows in the introns, or an arrow on the label "
+                             "of a gene too short for one. Rows without a label are "
                              "numbered 1, 2, 3 by coordinate, so they read left to "
                              "right even when the file is not sorted.")
     parser.add_argument("--recomb-map", type=Path, default=None,
@@ -566,14 +616,31 @@ def load_block_r2(path: Path, chrom: str, start: int, end: int,
     return r2, len(found), n_unphased, n_samples
 
 
+def _gene_name(label: str) -> str:
+    """The gene a fourth BED column names, '' for a blank, '.' or numbered cell."""
+    value = label.strip()
+    if not value or value == LABEL_HIDDEN or value.isdigit():
+        return ""
+    return value
+
+
 def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneExon]:
     """Read exon intervals from a BED file and clip them to the block span.
 
     BED is 0-based half-open, so start+1 is the first 1-based base and end is the
     1-based inclusive end. Rows on other contigs are ignored, following the same
-    case-insensitive, prefix-preserving contig rule as the tag table. The fourth
-    BED column is used as the exon label; a literal '.' keeps the box but hides
-    its label.
+    case-insensitive, prefix-preserving contig rule as the tag table.
+
+    Column 4 labels the box and column 5, when it reads '+' or '-', is the
+    transcript strand; any other value is left empty rather than guessed, so a
+    3- or 4-column file asks for neither arrows nor a direction mark. A name that
+    is neither '.' nor a plain exon number also names the gene the row belongs
+    to: every exon of that gene keeps its box, but the name survives on the
+    middle row only, from where the figure prints it once, centred on the gene's
+    own span. The group is the name alone, so a row whose fifth cell is missing
+    does not split its gene in two; the figure takes the direction from the rows
+    of that gene that do give one. A stock GENCODE/RefSeq export (chr, start,
+    end, gene_name, strand) therefore needs no hand-marked '.' rows.
 
     Exons are drawn and numbered in genome order rather than in the order the
     rows happen to be written, so an unsorted BED still reads 1, 2, 3 from left
@@ -582,7 +649,7 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
     row keeps its rank, so hiding a label leaves a gap in the visible numbers
     instead of renumbering every exon after it.
     """
-    intervals: List[Tuple[int, int, str]] = []
+    intervals: List[Tuple[int, int, str, str]] = []
     with open(path) as handle:
         for line_number, raw in enumerate(handle, start=1):
             line = raw.strip()
@@ -613,11 +680,27 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
             # row is in genome order; '.' is a label in its own right ('box only')
             # and must not be swapped for one.
             label = fields[3].strip() if len(fields) > 3 else ""
-            intervals.append((clipped_start, clipped_end, label))
+            strand = fields[4].strip() if len(fields) > 4 else ""
+            if strand not in STRANDS:
+                strand = ""
+            intervals.append((clipped_start, clipped_end, label, strand))
     intervals.sort(key=lambda interval: (interval[0], interval[1]))
-    exons: List[GeneExon] = [(exon_start, exon_end, label or str(rank))
-                             for rank, (exon_start, exon_end, label)
-                             in enumerate(intervals, start=1)]
+
+    exons: List[GeneExon] = []
+    groups: Dict[str, List[int]] = {}
+    for rank, (exon_start, exon_end, label, strand) in enumerate(intervals, start=1):
+        gene = _gene_name(label)
+        exons.append(GeneExon(exon_start, exon_end, label or str(rank), strand, gene))
+        if gene:
+            groups.setdefault(gene, []).append(len(exons) - 1)
+    # One name per gene: its middle exon keeps the text and every other exon of
+    # the group keeps only its box, so the name is printed once. The group is the
+    # name alone: a row that lost its strand cell still belongs to its gene.
+    for members in groups.values():
+        middle = members[(len(members) - 1) // 2]
+        for index in members:
+            if index != middle:
+                exons[index].label = LABEL_HIDDEN
     if not exons:
         warn(f"{path}: no exon intervals overlap {chrom}:{start:,}-{end:,}; "
              f"the gene-model panel is omitted.")
@@ -1065,6 +1148,140 @@ def position_axis(span: int) -> Tuple[float, str, int]:
     return 1.0, "bp", 0
 
 
+def _draw_introns(ax, boxes: Sequence[Tuple[GeneExon, float, float]], strand: str,
+                  span: int) -> bool:
+    """Join one gene's boxes and mark its direction in the introns.
+
+    The connector runs from the first box's left edge to the last one's right
+    edge along the boxes' centre line, and the arrowheads sit in the gaps between
+    them, one every ~4% of the plotted span, so their density follows the page
+    rather than the gene. A gap is only used when it can hold an arrow clear of
+    the widened boxes on both sides. The boxes are sorted here, so a gene whose
+    rows arrive out of order still connects its outer edges. Returns False when
+    no arrowhead was placed, so the caller can put the direction on the label
+    instead of losing it.
+    """
+    boxes = sorted(boxes, key=lambda box: box[1])
+    step = span * INTRON_ARROW_STEP
+    margin = span * INTRON_ARROW_MARGIN
+    half_width = span * INTRON_ARROW_HALF_WIDTH
+    facing = 1.0 if strand == "+" else -1.0
+
+    # Kept just under the baseline: a lighter line drawn over it would hollow out
+    # the dark axis along the gene and read as a printing artefact, while the
+    # baseline already connects the exons the way this line is meant to.
+    ax.plot([boxes[0][1] - boxes[0][2] / 2.0, boxes[-1][1] + boxes[-1][2] / 2.0],
+            [0.0, 0.0], color=COLOUR_MUTED, lw=0.8, solid_capstyle="butt", zorder=1.9)
+
+    xs: List[float] = []
+    ys: List[float] = []
+    for (_, centre, width), (_, next_centre, next_width) in zip(boxes, boxes[1:]):
+        gap_start = centre + width / 2.0 + margin
+        gap_end = next_centre - next_width / 2.0 - margin
+        if gap_end - gap_start < step * 0.5:
+            continue
+        count = max(1, int((gap_end - gap_start) // step))
+        first = (gap_start + gap_end) / 2.0 - step * (count - 1) / 2.0
+        for index in range(count):
+            tip = first + step * index
+            # tail above, tip on the line, tail below: one chevron, one stroke run
+            xs.extend([np.nan, tip - facing * half_width, tip,
+                       tip - facing * half_width])
+            ys.extend([np.nan, INTRON_ARROW_HALF_HEIGHT, 0.0,
+                       -INTRON_ARROW_HALF_HEIGHT])
+    if not xs:
+        return False
+    ax.plot(xs, ys, color=COLOUR_TEXT, lw=0.9, solid_capstyle="butt",
+            solid_joinstyle="miter", zorder=4)
+    return True
+
+
+def _gene_groups(
+        boxes: Sequence[Tuple[GeneExon, float, float]]) -> Dict[str, List[int]]:
+    """The box indexes of every named gene, in the order the boxes were given."""
+    groups: Dict[str, List[int]] = {}
+    for index, (exon, _, _) in enumerate(boxes):
+        if exon.gene:
+            groups.setdefault(exon.gene, []).append(index)
+    return groups
+
+
+def _group_strand(group: Sequence[GeneExon]) -> str:
+    """The strand a gene's rows agree on, '' when none of them names one.
+
+    One row missing its fifth BED cell must not split its gene in two: the name
+    is printed once and the direction comes from the rows that do give one. Two
+    contradicting strands on one name are a broken file; the first row wins and
+    the file is named, so the reader is not silently handed a transcript drawn
+    backwards.
+    """
+    strands = [exon.strand for exon in group if exon.strand]
+    if not strands:
+        return ""
+    if len(set(strands)) > 1:
+        warn(f"gene '{group[0].gene}' carries both '+' and '-' rows; "
+             f"drawing it as '{strands[0]}'.")
+    return strands[0]
+
+
+def _transcript_marks(ax, boxes: Sequence[Tuple[GeneExon, float, float]],
+                      span: int) -> Dict[str, str]:
+    """Draw the intron line and arrows of every gene; return the label marks.
+
+    A gene that cannot carry an intron arrow -- one single exon, or introns too
+    narrow at this zoom -- gets the direction on its label instead, so the
+    reading direction is never silently dropped. The returned mapping is {gene:
+    glyph} for those labels; a BED without a strand asks for neither the arrows
+    nor the marks and gets an empty mapping. Rows are grouped by gene name alone:
+    a row that lost its strand cell still belongs to the same gene.
+    """
+    marks: Dict[str, str] = {}
+    for gene, members in _gene_groups(boxes).items():
+        strand = _group_strand([boxes[index][0] for index in members])
+        if not strand:
+            # No fifth column, or a cell that is not '+' / '-': nothing to draw.
+            continue
+        if len(members) > 1 and _draw_introns(ax, [boxes[index] for index in members],
+                                              strand, span):
+            continue
+        marks[gene] = LABEL_GLYPH[strand]
+    return marks
+
+
+def _gene_labels(boxes: Sequence[Tuple[GeneExon, float, float]],
+                 marks: Dict[str, str]) -> List[Tuple[float, str]]:
+    """Every label panel a prints, as (anchor, text) in genome order.
+
+    A gene's name is anchored to the middle of the gene's own span -- from its
+    first exon's left edge to its last one's right edge -- and not to the exon
+    that happens to carry the text: the middle exon of a gene can sit a long way
+    from the centre of the gene it belongs to (PTEN's fifth exon is 15 kb from
+    the centre of PTEN), and the reader looks for the name in the middle of the
+    gene. A row that names no gene keeps its own text over its own box. Rows are
+    grouped by gene name alone, so a row without a strand cell neither splits the
+    name nor moves it.
+    """
+    labels: List[Tuple[float, str]] = []
+    for exon, centre, _ in boxes:
+        if not exon.gene and exon.label != LABEL_HIDDEN:
+            labels.append((centre, exon.label))
+
+    for gene, members in _gene_groups(boxes).items():
+        group = [boxes[index][0] for index in members]
+        # The text lives on the one exon that kept it (the middle one); a gene
+        # whose rows were all hidden still names itself.
+        text = next((exon.label for exon in group if exon.label != LABEL_HIDDEN),
+                    gene)
+        mark = marks.get(gene)
+        if mark is not None:
+            # The glyph already encodes the strand it was drawn for.
+            text = f"{mark} {text}" if mark == LABEL_GLYPH["-"] else f"{text} {mark}"
+        labels.append(((min(exon.start for exon in group) + max(exon.end for exon in group))
+                       / 2.0, text))
+    labels.sort(key=lambda item: item[0])
+    return labels
+
+
 def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
                 region_start: int, region_end: int, chrom: str,
                 scale: Tuple[float, str, int],
@@ -1074,49 +1291,50 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     """Panel a: optional gene model with tag-variant positions."""
     ax.hlines(0.0, region_start, region_end, color=COLOUR_TEXT, lw=1.6, zorder=2)
 
+    labelled = False
     if exons:
+        span = region_end - region_start + 1
         # Short exons are invisible at 100-kb scale, so each box is widened around
         # its true centre to stay legible in the schematic.
-        min_width = max((region_end - region_start + 1) * 0.006, 1.0)
-        # Labels share one baseline; exons closer together than one label width
-        # are nudged sideways and tied back to their box with a short leader.
-        min_gap = (region_end - region_start + 1) * 0.022
-        previous_x: Optional[float] = None
-        for exon_start, exon_end, label in exons:
-            centre = (exon_start + exon_end) / 2.0
-            width = max(exon_end - exon_start + 1, min_width)
+        min_width = max(span * 0.006, 1.0)
+        # Labels share one baseline; labels closer together than one label width
+        # are nudged sideways and tied back to their anchor with a short leader.
+        min_gap = span * 0.022
+        boxes = [(exon, (exon.start + exon.end) / 2.0,
+                  max(exon.end - exon.start + 1, min_width)) for exon in exons]
+        marks = _transcript_marks(ax, boxes, span)
+        labels = _gene_labels(boxes, marks)
+        for _, centre, width in boxes:
             ax.add_patch(Rectangle((centre - width / 2.0, -0.16), width, 0.32,
                                    facecolor=COLOUR_MUTED, edgecolor="none", zorder=3))
-            if label == LABEL_HIDDEN:
-                # The box stays, the label takes no room: the next label is
-                # placed as if this exon carried no text at all.
-                continue
-            label_x = centre if previous_x is None else max(centre, previous_x + min_gap)
-            if abs(label_x - centre) > 1.0:
-                ax.plot([centre, label_x], [-0.18, -0.27], color=COLOUR_MUTED,
+        previous_x: Optional[float] = None
+        for anchor, text in labels:
+            label_x = anchor if previous_x is None else max(anchor, previous_x + min_gap)
+            if abs(label_x - anchor) > 1.0:
+                ax.plot([anchor, label_x], [-0.18, -0.27], color=COLOUR_MUTED,
                         lw=0.5, solid_capstyle="butt", clip_on=False, zorder=2)
-            ax.text(label_x, -0.30, label, ha="center", va="top", fontsize=5.8,
+            ax.text(label_x, -0.30, text, ha="center", va="top", fontsize=5.8,
                     color=COLOUR_MUTED)
             previous_x = label_x
+        labelled = bool(labels)
 
     positions = np.asarray([info.pos for info in tag_infos], dtype=np.float64)
     if positions.size:
-        span = int(positions.max() - positions.min() + 1)
+        tag_span = int(positions.max() - positions.min() + 1)
         ax.vlines(positions, 0.22, 0.96, color=COLOUR_ACCENT, lw=1.0, zorder=2)
         ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT, edgecolors="none", zorder=3)
-        ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {span:,} bp)",
+        ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {tag_span:,} bp)",
                 color=COLOUR_ACCENT, fontsize=6.5, ha="left", va="bottom")
 
     # Keep the original 500-bp breathing room at 100-kb scale, but shrink it on
     # narrow blocks where it would otherwise dominate the plotted interval.
     pad = min(500.0, max((region_end - region_start + 1) * 0.02, 1.0))
     ax.set_xlim(region_start - pad, region_end + pad)
-    # The negative space exists for the exon labels; with no label to print (no
-    # gene model, or every exon marked '.') there is nothing to reserve -- but the
-    # bottom still has to stay below the boxes' own edge (-0.16), or the lower half
-    # of every box is clipped away.
-    has_labels = any(exon[2] != LABEL_HIDDEN for exon in exons)
-    if has_labels:
+    # The negative space exists for the labels; with no label to print (no gene
+    # model, or only boxes) there is nothing to reserve -- but the bottom still
+    # has to stay below the boxes' own edge (-0.16), or the lower half of every
+    # box is clipped away.
+    if labelled:
         bottom = -0.62
     else:
         bottom = -0.20 if exons else -0.05
