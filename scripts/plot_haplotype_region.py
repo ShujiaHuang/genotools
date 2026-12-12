@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Redraw one haplotype block from analyze_haplotype_region.py output.
+"""Redraw one or more haplotype blocks from analyze_haplotype_region.py output.
 
 The analysis run writes *.haplotype_tag_variants.tsv (or the merged
 *.all_haplotype_tag_variants.tsv carrying a leading block_id). This script takes
@@ -19,6 +19,13 @@ A --fst-tsv written with --all-blocks carries a block_id column and one tag-set
 row per block; panel c and the FST comparison use the plotted block's rows only,
 while the region_all rows stay region-wide (their block_id reads All) and are
 shared by every block.
+
+--block-id names the block to draw and also takes a comma-separated list
+(Block_01,Block_02) or 'all' for every block of the merged table, so one run can
+redraw a whole study. The two tables are read once and each block then picks its
+own rows, its own span, and its own gene model and map slice out of them. A
+single block keeps the plain output prefix; several blocks insert their id
+(<prefix>.Block_01.LD_FST.pdf) so that one block cannot overwrite the next.
 
 Only panel b needs the reference panel, and it is read with a single indexed
 vcf.fetch() over the block span, so the cost does not grow with the rest of the
@@ -53,6 +60,9 @@ Outputs (prefixed by -o/--out-prefix):
   .LD_FST.pdf           gene model, LD heatmap, cross-cohort frequencies
   .FST_Comparison.pdf   cross-population FST (only with --fst-tsv)
 
+With several blocks the same two files are written per block, with the block id
+inserted before the suffix: <prefix>.Block_01.LD_FST.pdf and so on.
+
 
 --ref-vcf ──► load_block_r2()  ──► r2 (K×K)
                  │                    └──► plot_block_overview(..., r2, ...) ──► _panel_ld() → 热图 + "Mean LD r²"
@@ -74,6 +84,17 @@ python3 plot_haplotype_region.py \
     --cmap YlOrRd \
     --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
     -o plots/Block_02_custom
+
+# Every block of the merged table in one run: plots/study.Block_01.LD_FST.pdf,
+# plots/study.Block_02.LD_FST.pdf, ... (or --block-id Block_01,Block_05 for a subset)
+python3 plot_haplotype_region.py \
+    --tag-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.all_haplotype_tag_variants.tsv \
+    --block-id all \
+    --ref-vcf bigcsII.Combine.chr1-22X.all_parents.HighQual.vcf.gz \
+    --gene-model pten_locus_exons.bed \
+    --recomb-map chr10.b38.gmap.gz \
+    --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
+    -o plots/study
 """
 
 import argparse
@@ -188,8 +209,12 @@ def parse_args() -> argparse.Namespace:
                         help="Tag table from analyze_haplotype_region.py; the merged "
                              "--all-blocks table keeps its block_id column.")
     parser.add_argument("--block-id", default=None,
-                        help="Block to draw (e.g. Block_02) when --tag-tsv has a "
-                             "block_id column; the first block is used when omitted.")
+                        help="Block to draw when --tag-tsv has a block_id column, as one "
+                             "name (Block_02), a comma-separated list "
+                             "(Block_01,Block_02) or 'all' for every block of the table; "
+                             "the first block is used when omitted. Several blocks append "
+                             "their id to --out-prefix so the pages do not overwrite "
+                             "each other.")
     parser.add_argument("--ref-vcf", type=Path, default=None,
                         help="Phased reference panel used to recompute the block's "
                              "pairwise LD r2 (fetched over the block span only).")
@@ -205,7 +230,9 @@ def parse_args() -> argparse.Namespace:
                         help="Exon BED (0-based half-open) drawn in panel a. Its "
                              "fourth column labels each exon; '.' there keeps the "
                              "box but hides the label, so a multi-gene cluster can "
-                             "name only the genes.")
+                             "name only the genes. Rows without a label are "
+                             "numbered 1, 2, 3 by coordinate, so they read left to "
+                             "right even when the file is not sorted.")
     parser.add_argument("--recomb-map", type=Path, default=None,
                         help="Genetic map drawn as a cM/Mb track on a right-hand "
                              "axis of panel a. A SHAPEIT5/GLIMPSE2 'pos chr cM' gmap "
@@ -292,30 +319,57 @@ def block_values(table: TagTable) -> List[str]:
     return seen
 
 
-def select_block(table: TagTable, block_id: Optional[str]) -> Tuple[Optional[str], List[Tuple[int, List[str]]]]:
-    """Rows of the requested block, or of the first block when none is named."""
+def parse_block_ids(token: Optional[str]) -> List[str]:
+    """Split --block-id on commas: trimmed, empties dropped, first use wins."""
+    if token is None:
+        return []
+    requested: List[str] = []
+    for part in token.split(","):
+        value = part.strip()
+        if value and value not in requested:
+            requested.append(value)
+    return requested
+
+
+def select_blocks(table: TagTable, block_id: Optional[str]
+                  ) -> List[Tuple[Optional[str], List[Tuple[int, List[str]]]]]:
+    """Rows of every requested block, still in the order they were asked for.
+
+    --block-id takes one name, a comma-separated list, or 'all' for every block of
+    the table. A table without a block_id column keeps behaving as it did before
+    the list was accepted: without --block-id its single tag set is the one block,
+    and naming a block stays an error.
+    """
+    requested = parse_block_ids(block_id)
     if "block_id" not in table.index:
-        if block_id is not None:
+        if requested:
             sys.exit(f"[ERROR] --block-id '{block_id}' requires a block_id column in "
                      f"{table.path} (was it written without --all-blocks?)")
-        return None, table.rows
+        return [(None, table.rows)]
 
     position = table.index["block_id"]
     available = block_values(table)
-    if block_id is None:
-        if not available:
-            sys.exit(f"[ERROR] {table.path} has a block_id column but every value is "
-                     f"empty; cannot pick a block")
+    if not available:
+        sys.exit(f"[ERROR] {table.path} has a block_id column but every value is "
+                 f"empty; cannot pick a block")
+    if not requested:
         first = available[0]
         warn(f"No --block-id given; drawing the first block '{first}'. Available: "
              f"{', '.join(available)}.")
-        return first, [(line, row) for line, row in table.rows
-                       if row[position].strip() == first]
-    if block_id not in available:
-        sys.exit(f"[ERROR] Block '{block_id}' is not present in {table.path} "
+        requested = [first]
+    # 'all' is the whole-table shorthand; a block literally named 'all' is still
+    # drawn because the expansion is a superset of any single name.
+    if any(value.lower() == "all" for value in requested):
+        requested = list(available)
+
+    missing = [value for value in requested if value not in available]
+    if missing:
+        names = ", ".join(f"'{value}'" for value in missing)
+        sys.exit(f"[ERROR] Block{'s' if len(missing) > 1 else ''} {names} "
+                 f"{'are' if len(missing) > 1 else 'is'} not present in {table.path} "
                  f"(available: {', '.join(available)}).")
-    return block_id, [(line, row) for line, row in table.rows
-                      if row[position].strip() == block_id]
+    return [(value, [(line, row) for line, row in table.rows
+                     if row[position].strip() == value]) for value in requested]
 
 
 def _to_float(text: Optional[str], where: str) -> Optional[float]:
@@ -518,10 +572,17 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
     BED is 0-based half-open, so start+1 is the first 1-based base and end is the
     1-based inclusive end. Rows on other contigs are ignored, following the same
     case-insensitive, prefix-preserving contig rule as the tag table. The fourth
-    BED column is used as the exon label; rows without one are numbered in file
-    order, while a literal '.' keeps the box but hides its label.
+    BED column is used as the exon label; a literal '.' keeps the box but hides
+    its label.
+
+    Exons are drawn and numbered in genome order rather than in the order the
+    rows happen to be written, so an unsorted BED still reads 1, 2, 3 from left
+    to right. A number is the exon's rank among the rows that are actually drawn
+    (other contigs and rows outside the block span are dropped first), and a '.'
+    row keeps its rank, so hiding a label leaves a gap in the visible numbers
+    instead of renumbering every exon after it.
     """
-    exons: List[GeneExon] = []
+    intervals: List[Tuple[int, int, str]] = []
     with open(path) as handle:
         for line_number, raw in enumerate(handle, start=1):
             line = raw.strip()
@@ -548,10 +609,15 @@ def load_gene_model(path: Path, chrom: str, start: int, end: int) -> List[GeneEx
             clipped_end = min(exon_end, end)
             if clipped_end < clipped_start:
                 continue
-            # A '.' cell is a label in its own right ("box only"), not a missing
-            # one, so it must not be swapped for the file-order number.
-            label = fields[3].strip() if len(fields) > 3 and fields[3].strip() else str(len(exons) + 1)
-            exons.append((clipped_start, clipped_end, label))
+            # An empty fourth column asks for a number, settled below once every
+            # row is in genome order; '.' is a label in its own right ('box only')
+            # and must not be swapped for one.
+            label = fields[3].strip() if len(fields) > 3 else ""
+            intervals.append((clipped_start, clipped_end, label))
+    intervals.sort(key=lambda interval: (interval[0], interval[1]))
+    exons: List[GeneExon] = [(exon_start, exon_end, label or str(rank))
+                             for rank, (exon_start, exon_end, label)
+                             in enumerate(intervals, start=1)]
     if not exons:
         warn(f"{path}: no exon intervals overlap {chrom}:{start:,}-{end:,}; "
              f"the gene-model panel is omitted.")
@@ -1037,8 +1103,7 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     if positions.size:
         span = int(positions.max() - positions.min() + 1)
         ax.vlines(positions, 0.22, 0.96, color=COLOUR_ACCENT, lw=1.0, zorder=2)
-        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT,
-                   edgecolors="none", zorder=3)
+        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT, edgecolors="none", zorder=3)
         ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {span:,} bp)",
                 color=COLOUR_ACCENT, fontsize=6.5, ha="left", va="bottom")
 
@@ -1065,8 +1130,7 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     # block span alone cannot prove GRCh38.
     ax.set_xlabel(f"{chrom}:{region_start:,}-{region_end:,} position ({scale[1]})")
     if recomb_positions is not None and recomb_rates is not None:
-        _panel_recomb(ax, recomb_positions, recomb_rates, region_start, region_end,
-                      recomb_ymax)
+        _panel_recomb(ax, recomb_positions, recomb_rates, region_start, region_end, recomb_ymax)
 
 
 def _panel_recomb(ax, positions: np.ndarray, rates: np.ndarray, start: int,
@@ -1559,95 +1623,20 @@ def main() -> None:
     cmap_name = _resolve_cmap(args.cmap).name
 
     table = read_tag_table(args.tag_tsv)
-    block_id, block_rows = select_block(table, args.block_id)
-    tags, chrom, tag_start, tag_end = build_tag_variants(table, block_rows)
-    title = f"block '{block_id}'" if block_id is not None else "tag set"
-    log(f"{args.tag_tsv}: {title} with {len(tags)} tag variant(s) on "
-        f"{chrom}:{tag_start:,}-{tag_end:,} "
-        f"({tag_end - tag_start + 1:,} bp).")
-
-    # Panel a spans --region when given, otherwise the tag span; panel b keeps
-    # fetching only the tag span either way.
-    region_start, region_end = tag_start, tag_end
-    if args.region is not None:
-        region_chrom, region_start, region_end = parse_region(args.region)
-        if region_chrom.lower() != chrom.lower():
-            sys.exit(f"[ERROR] --region contig '{region_chrom}' does not match "
-                     f"'{chrom}' in --tag-tsv.")
-        outside = [tag.pos for tag in tags if not region_start <= tag.pos <= region_end]
-        if outside:
-            warn(f"--region {args.region} excludes {len(outside)} of {len(tags)} tag "
-                 f"variant(s); those positions fall outside the plotted axis.")
-        log(f"Plotted interval: {chrom}:{region_start:,}-{region_end:,} "
-            f"({region_end - region_start + 1:,} bp) from --region.")
-
-    exons: List[GeneExon] = []
-    if args.gene_model is not None:
-        exons = load_gene_model(args.gene_model, chrom, region_start, region_end)
-        log(f"Gene model: {len(exons)} exon interval(s) from {args.gene_model}.")
-
-    recomb_positions: Optional[np.ndarray] = None
-    recomb_rates: Optional[np.ndarray] = None
-    if args.recomb_map is not None:
-        recomb_positions, recomb_rates = load_recomb_map(
-            args.recomb_map, chrom, region_start, region_end)
-        if recomb_positions.size:
-            mean_rate = interval_weighted_mean(recomb_positions, recomb_rates,
-                                               region_start, region_end)
-            log(f"Recombination: {recomb_positions.size} map point(s) from "
-                f"{args.recomb_map}; mean {mean_rate:.2f} cM/Mb over "
-                f"{chrom}:{region_start:,}-{region_end:,}.")
-
-    r2: Optional[np.ndarray] = None
-    blank_reason = "LD r² heatmap requires --ref-vcf"
-    if args.ref_vcf is None:
-        warn("No --ref-vcf supplied; the LD heatmap (panel b) is left blank.")
-    else:
-        r2, n_found, n_unphased, n_samples = load_block_r2(
-            args.ref_vcf, chrom, tag_start, tag_end, tags)
-        log(f"LD: {n_found}/{len(tags)} tag variant(s) found in {args.ref_vcf} "
-            f"({n_samples:,} samples), fetched from {chrom}:{tag_start:,}-{tag_end:,}.")
-        if n_found < len(tags):
-            warn(f"{len(tags) - n_found} tag variant(s) are absent from --ref-vcf; "
-                 f"their heatmap rows are blank and excluded from Mean LD r².")
-        if n_unphased:
-            warn(f"{n_unphased:,} tag-variant genotypes are unphased; their allele order "
-                 f"is taken as stored in the VCF, so the LD panel inherits that ordering "
-                 f"and only phased input gives a meaningful r².")
-
-        if n_found == 0:
-            r2 = None
-            blank_reason = "No tag variant of this block was found in --ref-vcf"
-
-        else:
-            # Cross-check the panel against the table it is meant to illustrate:
-            # the same genotypes must reproduce the table's mean_r2_to_other_tags.
-            mismatches = mean_r2_mismatches(tags, r2)
-            if mismatches:
-                examples = "; ".join(
-                    f"{tag.chrom}:{tag.pos:,} stored {stored:.4f} vs recomputed "
-                    f"{computed:.4f}"
-                    for tag, stored, computed in mismatches[:3])
-                warn(f"mean_r2_to_other_tags disagrees with the re-computed LD for "
-                     f"{len(mismatches)}/{len(tags)} tag variant(s) beyond "
-                     f"{MEAN_R2_TOLERANCE:g} ({examples}); --ref-vcf is probably not "
-                     f"the panel that wrote --tag-tsv (different phasing or sample "
-                     f"subset), so panel b shows that panel's LD, not the table's.")
-
+    selected = select_blocks(table, args.block_id)
+    # Both tables describe the whole run, so they are read once; every block then
+    # takes its own rows out of them instead of re-parsing the files.
     fst_rows = load_fst_table(args.fst_tsv) if args.fst_tsv is not None else []
     block_ids = block_values(table)
-    tag_fst_rows, region_fst_rows = select_fst_rows(fst_rows, block_id, block_ids)
-    fst_blocks = [str(row["block_id"]) for row in tag_fst_rows if row.get("block_id")]
-    if fst_blocks:
-        log(f"F_ST: panel c and the FST comparison use the haplotype_tag_variants "
-            f"rows of "
-            f"{', '.join(dict.fromkeys(fst_blocks))}; region_all rows stay "
-            f"block-independent.")
+    if len(selected) > 1:
+        log(f"Drawing {len(selected)} block(s) from {args.tag_tsv}: "
+            f"{', '.join(str(block) for block, _ in selected)}.")
 
-    fst_tag: Dict[str, float] = {}
+    # The FST table is block-independent apart from its per-block tag rows, so the
+    # population list and the cohort sizes are collected here, once.
+    fst_pops: List[str] = []
     pop_samples: Dict[str, int] = {}
     n_ref_from_fst: Optional[int] = None
-    fst_pops: List[str] = []
     for row in fst_rows:
         pop = _row_population(row)
         if pop not in fst_pops:
@@ -1657,9 +1646,6 @@ def main() -> None:
         if n_ref_from_fst is None or int(row["n_ref_samples"]) > n_ref_from_fst:
             n_ref_from_fst = int(row["n_ref_samples"])
 
-    for row in tag_fst_rows:
-        fst_tag[_row_population(row)] = float(row["fst"])
-
     pop_columns = [table.header[position][3:] for position, name in enumerate(table.names)
                    if name.startswith("af_") and len(table.header[position]) > 3]
     pops = _ordered_pops(pop_columns)
@@ -1667,45 +1653,144 @@ def main() -> None:
         warn("The tag table carries no af_<population> columns; panel c shows only the "
              "reference and NIPT cohorts.")
 
-    n_ref = _sample_count([_to_int(row[table.index["ref_an"]], "ref_an")
-                           for _, row in block_rows]) if "ref_an" in table.index else None
-    if n_ref is None:
-        n_ref = n_ref_from_fst
-
-    n_nipt = _sample_count([_to_int(row[table.index["nipt_an"]], "nipt_an")
-                            for _, row in block_rows]) if "nipt_an" in table.index else None
-
-    pop_values: Dict[str, List[Optional[float]]] = {
-        pop: [tag.pop_af.get(pop) for tag in tags] for pop in pops
-    }
-    # FST rows for a population the tag table has no AF column for would draw an
-    # empty bar; name them once instead of hiding them silently.
-    orphan_pops = [pop for pop in fst_tag if pop not in pop_values]
-    if orphan_pops:
-        warn(f"--fst-tsv has FST rows without af_ columns in --tag-tsv: "
-             f"{', '.join(orphan_pops)}.")
-
     args.out_prefix.parent.mkdir(parents=True, exist_ok=True)
-    overview = Path(f"{args.out_prefix}.LD_FST.pdf")
-    plot_block_overview(overview, tags, r2, n_ref, n_nipt,
-                        [tag.ref_af for tag in tags], [tag.nipt_af for tag in tags],
-                        pops, pop_values, pop_samples, fst_tag,
-                        region_start, region_end, chrom, exons, cmap_name, blank_reason,
-                        recomb_positions, recomb_rates, args.recomb_ymax)
-    log(f"Wrote {overview}")
+    for index, (block_id, block_rows) in enumerate(selected):
+        tags, chrom, tag_start, tag_end = build_tag_variants(table, block_rows)
+        title = f"block '{block_id}'" if block_id is not None else "tag set"
+        log(f"{args.tag_tsv}: {title} with {len(tags)} tag variant(s) on "
+            f"{chrom}:{tag_start:,}-{tag_end:,} "
+            f"({tag_end - tag_start + 1:,} bp).")
 
-    if not fst_rows:
-        return
+        # Panel a spans --region when given, otherwise this block's tag span; panel
+        # b keeps fetching only the tag span either way.
+        region_start, region_end = tag_start, tag_end
+        if args.region is not None:
+            region_chrom, region_start, region_end = parse_region(args.region)
+            if region_chrom.lower() != chrom.lower():
+                sys.exit(f"[ERROR] --region contig '{region_chrom}' does not match "
+                         f"'{chrom}' in --tag-tsv.")
+            outside = [tag.pos for tag in tags if not region_start <= tag.pos <= region_end]
+            if outside:
+                warn(f"--region {args.region} excludes {len(outside)} of {len(tags)} tag "
+                     f"variant(s); those positions fall outside the plotted axis.")
+            log(f"Plotted interval: {chrom}:{region_start:,}-{region_end:,} "
+                f"({region_end - region_start + 1:,} bp) from --region.")
 
-    usable_region_rows = [row for row in region_fst_rows if np.isfinite(float(row["fst"]))]
-    if not usable_region_rows:
-        warn("--fst-tsv has no usable region_all row; the FST comparison is skipped.")
-        return
+        # The exon BED and the genetic map are both sliced to the plotted interval,
+        # so they are read per block rather than once per run.
+        exons: List[GeneExon] = []
+        if args.gene_model is not None:
+            exons = load_gene_model(args.gene_model, chrom, region_start, region_end)
+            log(f"Gene model: {len(exons)} exon interval(s) from {args.gene_model}.")
 
-    fst_comparison = Path(f"{args.out_prefix}.FST_Comparison.pdf")
-    if plot_fst_comparison(fst_comparison, fst_pops, tag_fst_rows + usable_region_rows,
-                           pop_samples, n_ref_from_fst or 0, show_ci=not args.no_fst_ci):
-        log(f"Wrote {fst_comparison}")
+        recomb_positions: Optional[np.ndarray] = None
+        recomb_rates: Optional[np.ndarray] = None
+        if args.recomb_map is not None:
+            recomb_positions, recomb_rates = load_recomb_map(
+                args.recomb_map, chrom, region_start, region_end)
+            if recomb_positions.size:
+                mean_rate = interval_weighted_mean(recomb_positions, recomb_rates,
+                                                   region_start, region_end)
+                log(f"Recombination: {recomb_positions.size} map point(s) from "
+                    f"{args.recomb_map}; mean {mean_rate:.2f} cM/Mb over "
+                    f"{chrom}:{region_start:,}-{region_end:,}.")
+
+        r2: Optional[np.ndarray] = None
+        blank_reason = "LD r² heatmap requires --ref-vcf"
+        if args.ref_vcf is None:
+            warn("No --ref-vcf supplied; the LD heatmap (panel b) is left blank.")
+        else:
+            r2, n_found, n_unphased, n_samples = load_block_r2(
+                args.ref_vcf, chrom, tag_start, tag_end, tags)
+            log(f"LD: {n_found}/{len(tags)} tag variant(s) found in {args.ref_vcf} "
+                f"({n_samples:,} samples), fetched from {chrom}:{tag_start:,}-{tag_end:,}.")
+            if n_found < len(tags):
+                warn(f"{len(tags) - n_found} tag variant(s) are absent from --ref-vcf; "
+                     f"their heatmap rows are blank and excluded from Mean LD r².")
+            if n_unphased:
+                warn(f"{n_unphased:,} tag-variant genotypes are unphased; their allele order "
+                     f"is taken as stored in the VCF, so the LD panel inherits that ordering "
+                     f"and only phased input gives a meaningful r².")
+
+            if n_found == 0:
+                r2 = None
+                blank_reason = "No tag variant of this block was found in --ref-vcf"
+
+            else:
+                # Cross-check the panel against the table it is meant to illustrate:
+                # the same genotypes must reproduce the table's mean_r2_to_other_tags.
+                mismatches = mean_r2_mismatches(tags, r2)
+                if mismatches:
+                    examples = "; ".join(
+                        f"{tag.chrom}:{tag.pos:,} stored {stored:.4f} vs recomputed "
+                        f"{computed:.4f}"
+                        for tag, stored, computed in mismatches[:3])
+                    warn(f"mean_r2_to_other_tags disagrees with the re-computed LD for "
+                         f"{len(mismatches)}/{len(tags)} tag variant(s) beyond "
+                         f"{MEAN_R2_TOLERANCE:g} ({examples}); --ref-vcf is probably not "
+                         f"the panel that wrote --tag-tsv (different phasing or sample "
+                         f"subset), so panel b shows that panel's LD, not the table's.")
+
+        tag_fst_rows, region_fst_rows = select_fst_rows(fst_rows, block_id, block_ids)
+        fst_blocks = [str(row["block_id"]) for row in tag_fst_rows if row.get("block_id")]
+        if fst_blocks:
+            log(f"F_ST: panel c and the FST comparison use the haplotype_tag_variants "
+                f"rows of "
+                f"{', '.join(dict.fromkeys(fst_blocks))}; region_all rows stay "
+                f"block-independent.")
+
+        fst_tag: Dict[str, float] = {}
+        for row in tag_fst_rows:
+            fst_tag[_row_population(row)] = float(row["fst"])
+
+        n_ref = _sample_count([_to_int(row[table.index["ref_an"]], "ref_an")
+                               for _, row in block_rows]) if "ref_an" in table.index else None
+        if n_ref is None:
+            n_ref = n_ref_from_fst
+
+        n_nipt = _sample_count([_to_int(row[table.index["nipt_an"]], "nipt_an")
+                                for _, row in block_rows]) if "nipt_an" in table.index else None
+
+        pop_values: Dict[str, List[Optional[float]]] = {
+            pop: [tag.pop_af.get(pop) for tag in tags] for pop in pops
+        }
+        # FST rows for a population the tag table has no AF column for would draw an
+        # empty bar; name them once instead of hiding them silently.
+        orphan_pops = [pop for pop in fst_tag if pop not in pop_values]
+        if orphan_pops:
+            warn(f"--fst-tsv has FST rows without af_ columns in --tag-tsv: "
+                 f"{', '.join(orphan_pops)}.")
+
+        # One block keeps the plain prefix it has always had; several blocks are told
+        # apart by their id so that one run cannot overwrite the previous block.
+        if len(selected) == 1:
+            prefix = args.out_prefix
+        else:
+            named = block_id if block_id is not None else f"block{index + 1}"
+            prefix = Path(f"{args.out_prefix}.{named}")
+        overview = Path(f"{prefix}.LD_FST.pdf")
+        plot_block_overview(overview, tags, r2, n_ref, n_nipt,
+                            [tag.ref_af for tag in tags], [tag.nipt_af for tag in tags],
+                            pops, pop_values, pop_samples, fst_tag,
+                            region_start, region_end, chrom, exons, cmap_name, blank_reason,
+                            recomb_positions, recomb_rates, args.recomb_ymax)
+        log(f"Wrote {overview}")
+
+        if fst_rows:
+            usable_region_rows = [row for row in region_fst_rows
+                                  if np.isfinite(float(row["fst"]))]
+            if not usable_region_rows:
+                warn("--fst-tsv has no usable region_all row; the FST comparison is skipped.")
+            else:
+                fst_comparison = Path(f"{prefix}.FST_Comparison.pdf")
+                if plot_fst_comparison(fst_comparison, fst_pops,
+                                       tag_fst_rows + usable_region_rows,
+                                       pop_samples, n_ref_from_fst or 0,
+                                       show_ci=not args.no_fst_ci):
+                    log(f"Wrote {fst_comparison}")
+        # Both plotters close their own figure; this makes sure a block that stopped
+        # early cannot leave one alive for the next.
+        plt.close("all")
 
 
 if __name__ == "__main__":
