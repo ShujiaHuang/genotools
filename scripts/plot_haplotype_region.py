@@ -23,9 +23,9 @@ shared by every block.
 --block-id names the block to draw and also takes a comma-separated list
 (Block_01,Block_02) or 'all' for every block of the merged table, so one run can
 redraw a whole study. The two tables are read once and each block then picks its
-own rows, its own span, and its own gene model and map slice out of them. A
-single block keeps the plain output prefix; several blocks insert their id
-(<prefix>.Block_01.LD_FST.pdf) so that one block cannot overwrite the next.
+own rows, its own span, and its own gene model and map slice out of them. Every
+named block inserts its id into the output name (<prefix>.Block_01.LD_FST.pdf),
+one block or ten, so two runs can never land on the same file.
 
 Without --block-id a merged table asks for no block in particular, and no block
 is what the page gets: panels b and c describe one tag set's LD matrix and
@@ -36,6 +36,31 @@ usual, and prints no panel letter, because a page holding one panel is not panel
 'a' of anything. --ref-vcf and --fst-tsv only feed panels b and c, so they are
 not read in that mode. A table without a block_id column is already one tag set
 and keeps the three-panel page.
+
+That region page measures itself instead of the three-panel page: nothing above
+or below it has to keep a size, so it pays for what it holds -- 1.35 in for the
+tag lollipops, the summary line and the room under the axis, 0.22 in per
+haplotype-block span track and 0.30 in per gene track row -- and is then held
+within 1.80 in and 8.6 in (218 mm). Every gene row is therefore drawn at the
+size it has on a single-gene page whether the interval holds two of them or
+fifteen; only about twenty-five rows reach the cap, and a warning then says the
+rows were drawn smaller rather than clipped.
+
+When the table carries a block_id column the region page also draws the blocks
+themselves: one compact span track per block between the tag stems and the first
+gene row -- a bar from the block's first to its last tag position, with an end
+cap at each end and the block id printed above its midpoint -- packed greedily
+into the first row whose bars and labels do not overprint. The summary line then
+reads 'Haplotype blocks (n=...), tag variants (n=..., span ... bp)'.
+--highlight-block takes one block id or a comma-separated list and keeps those
+bars, and the stems of their tag variants, in the accent hue, while the other
+blocks and their tags stay grey and blue as the background they are read against.
+
+--region-overview asks a run that draws named blocks (--block-id all, or a list)
+for that region page as well, as <prefix>.Region_Overview.pdf beside the
+per-block pages; without it such a run writes only the blocks it was asked for.
+A run with no --block-id is already drawing the region page and gets no second
+copy of it.
 
 Only panel b needs the reference panel, and it is read with a single indexed
 vcf.fetch() over the block span, so the cost does not grow with the rest of the
@@ -101,14 +126,17 @@ anchored to the left edge of each y-axis label, open frames (no top/right
 spines), 183-mm double-column canvas trimmed with bbox_inches="tight", and
 pdf.fonttype = 42 so every label stays editable.
 
-Outputs (prefixed by -o/--out-prefix):
-  .LD_FST.pdf           gene model, LD heatmap, cross-cohort frequencies
-  .FST_Comparison.pdf   cross-population FST (only with --fst-tsv)
+Outputs, one pair per drawn block:
+  <prefix>.<block_id>.LD_FST.pdf           gene model, LD heatmap, frequencies
+  <prefix>.<block_id>.FST_Comparison.pdf   cross-population FST (only with --fst-tsv)
+  <prefix>.Region_Overview.pdf             the region page (only with --region-overview)
 
-With several blocks the same two files are written per block, with the block id
-inserted before the suffix: <prefix>.Block_01.LD_FST.pdf and so on. A merged
-table drawn without --block-id keeps the suffix it has always had, but that page
-holds panel a alone, and no FST comparison is written.
+The id is in the name even when a single block is drawn, so the page carries its
+block and two runs cannot land on the same file. A run with no block -- a table
+without a block_id column, or a merged table drawn without --block-id -- has no
+id to insert and writes <prefix>.LD_FST.pdf; in the merged case that page holds
+panel a alone and no FST comparison is written. --region-overview adds the same
+region page to a run that does draw blocks, under its own fixed name.
 
 
 --ref-vcf ──► load_block_r2()  ──► r2 (K×K)
@@ -121,6 +149,7 @@ holds panel a alone, and no FST comparison is written.
 
 Example
 -------
+# One block: plots/pten.Block_02.LD_FST.pdf and plots/pten.Block_02.FST_Comparison.pdf
 python3 plot_haplotype_region.py \
     --tag-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.all_haplotype_tag_variants.tsv \
     --block-id Block_02 \
@@ -130,13 +159,26 @@ python3 plot_haplotype_region.py \
     --recomb-map chr10.b38.gmap.gz \
     --cmap YlOrRd \
     --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
-    -o plots/Block_02_custom
+    -o plots/pten
 
 # Every block of the merged table in one run: plots/study.Block_01.LD_FST.pdf,
 # plots/study.Block_02.LD_FST.pdf, ... (or --block-id Block_01,Block_05 for a subset)
 python3 plot_haplotype_region.py \
     --tag-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.all_haplotype_tag_variants.tsv \
     --block-id all \
+    --ref-vcf bigcsII.Combine.chr1-22X.all_parents.HighQual.vcf.gz \
+    --gene-model pten_locus_exons.bed \
+    --recomb-map chr10.b38.gmap.gz \
+    --fst-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.fst_summary.tsv \
+    -o plots/study
+
+# The same run plus the page over the whole region,
+# plots/study.Region_Overview.pdf, with Block_02 read against the blocks around it
+python3 plot_haplotype_region.py \
+    --tag-tsv haplotype_pad4Mb/bigcsII.chr10_86000000_90000000.all_haplotype_tag_variants.tsv \
+    --block-id all \
+    --region-overview \
+    --highlight-block Block_02 \
     --ref-vcf bigcsII.Combine.chr1-22X.all_parents.HighQual.vcf.gz \
     --gene-model pten_locus_exons.bed \
     --recomb-map chr10.b38.gmap.gz \
@@ -160,7 +202,7 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -279,6 +321,39 @@ PLOT_ROW_RATIOS = (1.05, 2.35)
 PLOT_BASE_HSPACE = 0.55
 PLOT_MAX_HEIGHT_IN = 8.6        # 218 mm, under the 225 mm two-column limit
 
+# The region page -- panel a alone -- is not a three-panel page: nothing above or
+# below it has to keep a size, so it is measured against what it actually holds
+# instead of against PLOT_BASE_HEIGHT_IN and PLOT_ROW_RATIOS. The top band pays
+# for the tag lollipops, the summary line above them and the tick labels and
+# axis title under the axes; then one row per haplotype-block span track and one
+# row period per gene track. Every gene row adds exactly
+# SINGLE_PANEL_GENE_ROW_IN of page and of panel together, so the rows keep the
+# size a single-gene page has always drawn them at whether the window holds two
+# of them or fifteen: the page grows by the row instead of the rows shrinking
+# into the page. Only the two-column cap can still compress them, and it says so.
+SINGLE_PANEL_TOP_IN = 1.35        # lollipops + summary line + room under the axes
+SINGLE_PANEL_BLOCK_ROW_IN = 0.22  # one haplotype-block span track
+SINGLE_PANEL_GENE_ROW_IN = 0.30   # one gene track row, the single-gene period
+SINGLE_PANEL_MIN_HEIGHT_IN = 1.80
+SINGLE_PANEL_XLABEL_IN = 0.55     # tick labels and axis title, under the axes
+SINGLE_PANEL_TOP_PAD_IN = 0.10    # air above the topmost printed line
+SINGLE_PANEL_WIDTH_IN = 7.2       # 183 mm, the double-column canvas
+SINGLE_PANEL_LEFT_IN = 0.12       # panel a carries no y tick labels
+SINGLE_PANEL_RIGHT_IN = 0.50      # room for the recombination twin axis label
+
+# The block span track sits between the tag stems and the first gene row: a bar
+# per haplotype block over the ground its tag variants cover, its id printed
+# above the middle of the bar, packed into one row each time two labels would
+# overprint. The stem foot is lifted over the last bar and its name, so the
+# lollipops never run down through a bar.
+BLOCK_BASE = 0.30                 # first span bar, panel units above row 0
+BLOCK_LABEL_GAP = 0.10            # block id above its own bar
+BLOCK_CAP_HALF = 0.07             # end cap, panel units either side of the bar
+BLOCK_BAND_TAIL = 0.34            # from the last bar to the tag-stem foot
+TAG_STEM_TOP = 0.96               # head of the tag-variant stems, panel units
+TAG_LABEL_GAP = 0.14              # summary line above the stem heads
+REGION_TOP_AIR = 0.10             # air kept above the summary line
+
 # Colour-blind-safe palette shared with analyze_haplotype_region.py. The hues
 # follow Paul Tol's qualitative schemes (blue / red / green plus a neutral grey)
 # and stay distinguishable under protanopia and deuteranopia; one meaning per
@@ -355,9 +430,10 @@ def parse_args() -> argparse.Namespace:
                              "(Block_01,Block_02) or 'all' for every block of the table. "
                              "Omitting it draws no block at all: the run then writes "
                              "panel a alone, over every tag variant of the file, and "
-                             "panels b and c are not drawn. Several blocks append "
-                             "their id to --out-prefix so the pages do not overwrite "
-                             "each other.")
+                             "panels b and c are not drawn. The id is inserted into "
+                             "every output name (<prefix>.<block-id>.LD_FST.pdf), one "
+                             "block or several, so two runs cannot overwrite each "
+                             "other.")
     parser.add_argument("--ref-vcf", type=Path, default=None,
                         help="Phased reference panel used to recompute the block's "
                              "pairwise LD r2 (fetched over the block span only). Only "
@@ -411,8 +487,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-fst-ci", action="store_true",
                         help="Do not show the 95%% jackknife confidence intervals in "
                              "the FST comparison; the intervals stay in --fst-tsv.")
+    parser.add_argument("--highlight-block", default=None,
+                        help="Block id, or a comma-separated list, to single out on "
+                             "the region page: its span bar and its tag stems keep "
+                             "the accent hue while every other block of the table is "
+                             "drawn grey and blue as the background it is read "
+                             "against. The three-panel block pages draw one block "
+                             "each and are not restyled.")
+    parser.add_argument("--region-overview", action="store_true",
+                        help="Also write <prefix>.Region_Overview.pdf: one page over "
+                             "every tag variant of the table, beside the per-block "
+                             "pages the run draws. Meant for --block-id all or a "
+                             "list; a run without --block-id already writes the "
+                             "region page and gets no second copy of it.")
     parser.add_argument("-o", "--out-prefix", required=True, type=Path,
-                        help="Output prefix; the PDFs get a fixed suffix.")
+                        help="Output prefix; a drawn block's id and a fixed suffix "
+                             "are appended to it (<prefix>.<block-id>.LD_FST.pdf).")
     return parser.parse_args()
 
 
@@ -613,6 +703,118 @@ def build_tag_variants(table: TagTable, rows: Sequence[Tuple[int, List[str]]],
              f"each position is drawn once.")
     tags.sort(key=lambda tag: (tag.pos, tag.ref, tag.alt))
     return tags, chrom, tags[0].pos, tags[-1].pos
+
+
+@dataclass
+class BlockSpan:
+    """One haplotype block as the region page draws it: its span and its tags.
+
+    start/end are the first and last tag position of the block -- the analysis
+    run names a block and writes its variants, not its coordinates -- and n_tags
+    counts the rows that name it. row is the span track the packing gave the bar.
+    """
+
+    name: str
+    start: int
+    end: int
+    n_tags: int
+    row: int = 0
+
+
+def block_spans(table: TagTable, region_start: int, region_end: int
+                ) -> List[BlockSpan]:
+    """Every block of the table that touches the plotted interval, left to right.
+
+    A block that lies wholly outside --region cannot be drawn on the axis and is
+    dropped rather than piled onto the edge of it; a block that only overlaps is
+    clipped to the axis, so the bar says as much as the page can show.
+    """
+    if "block_id" not in table.index:
+        return []
+    block_at = table.index["block_id"]
+    pos_at = table.index["pos"]
+    found: Dict[str, BlockSpan] = {}
+    for line_number, row in table.rows:
+        name = row[block_at].strip()
+        if not name:
+            continue
+        pos = _to_int(row[pos_at], f"{table.path}:{line_number} column pos")
+        if pos is None:
+            continue
+        span = found.get(name)
+        if span is None:
+            found[name] = BlockSpan(name=name, start=pos, end=pos, n_tags=1)
+        else:
+            span.start = min(span.start, pos)
+            span.end = max(span.end, pos)
+            span.n_tags += 1
+    kept = [span for span in found.values()
+            if span.end >= region_start and span.start <= region_end]
+    for span in kept:
+        span.start = max(span.start, region_start)
+        span.end = min(span.end, region_end)
+    return sorted(kept, key=lambda span: (span.start, span.end, span.name))
+
+
+def pack_block_spans(spans: Sequence[BlockSpan], region_start: int,
+                     region_end: int) -> List[BlockSpan]:
+    """Pack the block bars into the first track row their labels do not overprint.
+
+    The same rule the gene tracks are packed by: what a bar claims on its row is
+    its interval widened to EXON_BOX_MIN_SPAN plus the ground its id takes at
+    GENE_LABEL_CHAR_SPAN per character, since two blocks of a few hundred bp are
+    narrower than the name printed between them. Two bars share a row exactly
+    when those claims do not touch, and the interval claim is the block's own
+    span with no half-base margin, so neighbouring blocks of one haplotype map
+    stay on one row instead of zigzagging over a shared boundary variant.
+    """
+    span = region_end - region_start + 1
+    box_min = max(span * EXON_BOX_MIN_SPAN, 1.0)
+    row_ends: List[float] = []
+    packed = list(spans)
+    for item in sorted(packed, key=lambda bar: (bar.start, bar.end, bar.name)):
+        centre = (item.start + item.end) / 2.0
+        # The bar claims its own interval and nothing more -- end - start, so an
+        # interval of one base claims none of the ground beside it. Two blocks
+        # that meet on a boundary variant therefore share a track instead of
+        # trading rows over half a base each; only the id printed at the midpoint
+        # must not overprint, which is what the label term below is for.
+        half = max(item.end - item.start, box_min) / 2.0
+        half = max(half, len(item.name) * GENE_LABEL_CHAR_SPAN * span / 2.0)
+        left, right = centre - half, centre + half
+        row = next((index for index, end in enumerate(row_ends) if left >= end), None)
+        if row is None:
+            row = len(row_ends)
+            row_ends.append(right)
+        else:
+            row_ends[row] = max(row_ends[row], right)
+        item.row = row
+    return sorted(packed, key=lambda bar: (bar.row, bar.start, bar.end, bar.name))
+
+
+def tag_keys_of_blocks(table: TagTable, names: Sequence[str]) -> Set[VariantKey]:
+    """Keys of every tag row that belongs to one of the named blocks.
+
+    --highlight-block is about blocks, and what a page colours is their variants,
+    so the ids are resolved to the variants the table stores under them rather
+    than to positions: two blocks can share a boundary variant, and a run that
+    highlights one of them is still drawing that variant.
+    """
+    if "block_id" not in table.index or not names:
+        return set()
+    wanted = set(names)
+    block_at = table.index["block_id"]
+    keys: Set[VariantKey] = set()
+    for line_number, row in table.rows:
+        if row[block_at].strip() not in wanted:
+            continue
+        values = dict(zip(table.names, row))
+        pos = _to_int(values.get("pos"), f"{table.path}:{line_number} column pos")
+        if pos is None:
+            continue
+        keys.add((values["chrom"].strip().lower(), pos,
+                  values["ref"].strip().upper(), values["alt"].strip().upper()))
+    return keys
 
 
 def open_variant_file(path: Path) -> pysam.VariantFile:
@@ -1561,6 +1763,34 @@ def _gene_labels(boxes: Sequence[Tuple[GeneExon, float, float]],
     return labels
 
 
+def _draw_block_spans(ax, spans: Sequence["BlockSpan"], base_y: float,
+                      pitch: float, highlight: Sequence[str] = ()) -> None:
+    """Draw one span bar per haplotype block, its id above the bar's middle.
+
+    The bar covers the ground a block's tag variants cover, with a short cap at
+    each end so two touching blocks still read as two ends and not as one rule
+    that runs on. Rows are numbered from the top, the way the gene tracks below
+    count them, so the first block of the file is also the first bar read down
+    the page. --highlight-block keeps the named blocks in the accent hue and
+    drops every other bar to grey, so the page shows the blocks under discussion
+    against the ones around them instead of hiding what is around them.
+    """
+    chosen = set(highlight)
+    top_row = max((span.row for span in spans), default=0)
+    for span in spans:
+        y = base_y + (top_row - span.row) * pitch
+        if not chosen:
+            colour = COLOUR_PRIMARY
+        else:
+            colour = COLOUR_ACCENT if span.name in chosen else COLOUR_MUTED
+        ax.hlines(y, span.start, span.end, color=colour, lw=2.4, zorder=2,
+                  capstyle="butt")
+        ax.vlines([span.start, span.end], y - BLOCK_CAP_HALF, y + BLOCK_CAP_HALF,
+                  color=colour, lw=1.0, zorder=2)
+        ax.text((span.start + span.end) / 2.0, y + BLOCK_LABEL_GAP, span.name,
+                ha="center", va="bottom", fontsize=5.5, color=colour, zorder=3)
+
+
 def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
                 region_start: int, region_end: int, chrom: str,
                 scale: Tuple[float, str, int],
@@ -1568,7 +1798,17 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
                 recomb_rates: Optional[np.ndarray] = None,
                 recomb_ymax: Optional[float] = None,
                 tracks: Optional[Sequence[GeneTrack]] = None,
-                track_pitch: float = GENE_TRACK_PITCH) -> None:
+                track_pitch: float = GENE_TRACK_PITCH,
+                stem_foot: float = TAG_STEM_BOTTOM,
+                stem_top: float = TAG_STEM_TOP,
+                y_top: float = PANEL_A_TOP,
+                bottom: Optional[float] = None,
+                tag_colours: Optional[Sequence[str]] = None,
+                summary: Optional[str] = None,
+                block_spans: Sequence[BlockSpan] = (),
+                block_base: float = BLOCK_BASE,
+                block_pitch: float = 0.0,
+                highlight: Sequence[str] = ()) -> None:
     """Panel a: a LocusZoom-style gene track over the tag-variant positions.
 
     Genes whose boxes and names would overprint are stacked on baselines of
@@ -1584,6 +1824,14 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     the single-row panel has always drawn them.
     The caller passes the tracks it already packed, because the row count is what
     sizes the page; without them they are packed here.
+
+    The region page measures itself, so it also places the furniture: stem_foot
+    and stem_top lift the lollipops over the haplotype-block span track it draws
+    instead of over a fixed rule, y_top and bottom are the panel's own data range
+    for the row count it holds, and summary replaces the tag line with the line
+    that counts blocks and tags together. tag_colours de-emphasises the tag stems
+    of the blocks a run does not highlight. All of them default to the values the
+    three-panel page draws at, so that page is unchanged pixel for pixel.
     """
     tracks = (gene_tracks(exons, region_start, region_end) if tracks is None
               else list(tracks))
@@ -1668,28 +1916,37 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     # model, or only boxes) there is nothing to reserve -- but the bottom still
     # has to stay below the boxes' own edge (-0.16), or the lower half of every
     # box is clipped away. Every extra track row adds its pitch on top of that.
-    if labelled:
-        bottom = lowest + PANEL_A_SINGLE_BOTTOM
-    elif exons:
-        # Boxes but no name under them: the band only has to clear the boxes of
-        # the last track, which is at lowest.
-        bottom = lowest - 0.20
-    else:
-        bottom = -0.05
+    if bottom is None:
+        if labelled:
+            bottom = lowest + PANEL_A_SINGLE_BOTTOM
+        elif exons:
+            # Boxes but no name under them: the band only has to clear the boxes of
+            # the last track, which is at lowest.
+            bottom = lowest - 0.20
+        else:
+            bottom = -0.05
 
     positions = np.asarray([info.pos for info in tag_infos], dtype=np.float64)
     if positions.size:
         tag_span = int(positions.max() - positions.min() + 1)
+        colours = (list(tag_colours) if tag_colours is not None
+                   else [COLOUR_ACCENT] * positions.size)
         # One fixed foot whatever the track count: the lollipop belongs to the
         # top of the panel and must not run down behind the gene rows. The rule
         # under it is what the stems stand on.
-        ax.hlines(TAG_STEM_BOTTOM, region_start, region_end, color=COLOUR_TEXT, lw=0.8, zorder=2)
-        ax.vlines(positions, TAG_STEM_BOTTOM, 0.96, color=COLOUR_ACCENT, lw=1.0, zorder=2)
-        ax.scatter(positions, np.full(positions.size, 0.96), s=12, c=COLOUR_ACCENT, edgecolors="none", zorder=3)
-        ax.text(region_start, 1.10, f"Tag variants (n={positions.size}, span {tag_span:,} bp)",
-                color=COLOUR_ACCENT, fontsize=6.5, ha="left", va="bottom")
+        ax.hlines(stem_foot, region_start, region_end, color=COLOUR_TEXT, lw=0.8, zorder=2)
+        ax.vlines(positions, stem_foot, stem_top, colors=colours, lw=1.0, zorder=2)
+        ax.scatter(positions, np.full(positions.size, stem_top), s=12, c=colours,
+                   edgecolors="none", zorder=3)
+        ax.text(region_start, stem_top + TAG_LABEL_GAP,
+                summary or f"Tag variants (n={positions.size}, span {tag_span:,} bp)",
+                color=COLOUR_ACCENT if summary is None else COLOUR_TEXT,
+                fontsize=6.5, ha="left", va="bottom")
 
-    ax.set_ylim(bottom, PANEL_A_TOP)
+    if block_spans:
+        _draw_block_spans(ax, block_spans, block_base, block_pitch, highlight)
+
+    ax.set_ylim(bottom, y_top)
     ax.set_yticks([])
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
@@ -1960,12 +2217,100 @@ def overview_geometry(n_tracks: int) -> OverviewGeometry:
                             track_pitch=pitch)
 
 
+@dataclass
+class RegionGeometry:
+    """Page and panel numbers of the one-panel region page.
+
+    Unlike OverviewGeometry this does not describe a slice of the three-panel
+    page: the region page has no panels b and c whose size has to be kept, so it
+    is measured top to bottom against what it holds, and scale -- the inches one
+    panel unit is drawn at -- stays fixed, so a gene row comes out the same size
+    whatever the page height turned out to be.
+    """
+
+    figure_height: float
+    axes_height: float
+    scale: float
+    bottom: float
+    y_top: float
+    stem_foot: float
+    stem_top: float
+    title_y: float
+    block_base: float
+    block_pitch: float
+    block_tracks: int
+
+
+def region_geometry(n_gene_tracks: int, n_block_tracks: int,
+                    has_exons: bool) -> RegionGeometry:
+    """Size the region page from the rows it holds, not from a three-panel page.
+
+    The page is asked for the fixed top band, one row per haplotype-block span
+    track and one row period per gene track, and that height is then held within
+    [SINGLE_PANEL_MIN_HEIGHT_IN, PLOT_MAX_HEIGHT_IN]. The panel keeps a fixed
+    inches-per-unit scale -- one gene row period over GENE_TRACK_PITCH -- so the
+    rows are drawn at the size a single-gene page always had, and the height the
+    row count did not need is split between a longer lollipop and air above the
+    summary line rather than turning into a squeeze. Rows are anchored at the
+    foot of the lowest gene track, as on the three-panel page.
+
+    Only when the cap has to cut in -- about twenty-five gene rows -- is the
+    scale reduced: a row drawn smaller is still readable, a row cut off or pushed
+    past the page edge is not, and the warning says which happened.
+    """
+    def layout(scale: float) -> Tuple[float, float, float, float]:
+        """Block pitch, stem foot, stem head and summary baseline at this scale."""
+        block_pitch = SINGLE_PANEL_BLOCK_ROW_IN / scale
+        if n_block_tracks:
+            # Clear of the last bar and of the id printed above it.
+            stem_foot = BLOCK_BASE + (n_block_tracks - 1) * block_pitch + BLOCK_BAND_TAIL
+        else:
+            stem_foot = TAG_STEM_BOTTOM
+        stem_top = stem_foot + (TAG_STEM_TOP - TAG_STEM_BOTTOM)
+        return block_pitch, stem_foot, stem_top, stem_top + TAG_LABEL_GAP
+
+    lowest = -max(0, n_gene_tracks - 1) * GENE_TRACK_PITCH
+    bottom = lowest + (PANEL_A_SINGLE_BOTTOM if has_exons else -0.05)
+    scale = SINGLE_PANEL_GENE_ROW_IN / GENE_TRACK_PITCH
+    block_pitch, stem_foot, stem_top, title_y = layout(scale)
+    # The panel units the drawing needs at the single-gene scale, summary line
+    # and the air above it included.
+    content = title_y + REGION_TOP_AIR - bottom
+    asked = (SINGLE_PANEL_TOP_IN
+             + n_block_tracks * SINGLE_PANEL_BLOCK_ROW_IN
+             + n_gene_tracks * SINGLE_PANEL_GENE_ROW_IN)
+    needed = content * scale + SINGLE_PANEL_XLABEL_IN + SINGLE_PANEL_TOP_PAD_IN
+    height = min(max(asked, needed, SINGLE_PANEL_MIN_HEIGHT_IN), PLOT_MAX_HEIGHT_IN)
+    axes_height = height - SINGLE_PANEL_XLABEL_IN - SINGLE_PANEL_TOP_PAD_IN
+    span = axes_height / scale
+    if span < content:
+        warn(f"{n_gene_tracks} gene track row(s) do not fit under "
+             f"{PLOT_MAX_HEIGHT_IN:g} in; the region page draws its rows smaller "
+             f"rather than clip them, to stay within the two-column limit.")
+        scale = axes_height / content
+        block_pitch, stem_foot, stem_top, title_y = layout(scale)
+        span = content
+    # Half of what the rows did not need lengthens the lollipops, half stays as
+    # air over the summary line, so the page reads as filled instead of as a
+    # drawing pinned to the bottom with a blank band on top.
+    grow = max(0.0, span - content) / 2.0
+    return RegionGeometry(figure_height=height, axes_height=axes_height,
+                          scale=scale, bottom=bottom, y_top=bottom + span,
+                          stem_foot=stem_foot, stem_top=stem_top + grow,
+                          title_y=title_y + grow, block_base=BLOCK_BASE,
+                          block_pitch=block_pitch, block_tracks=n_block_tracks)
+
+
 def plot_region_panel(path: Path, tag_infos: Sequence[TagVariant],
                       region_start: int, region_end: int, chrom: str,
                       exons: Sequence[GeneExon],
                       recomb_positions: Optional[np.ndarray] = None,
                       recomb_rates: Optional[np.ndarray] = None,
-                      recomb_ymax: Optional[float] = None) -> None:
+                      recomb_ymax: Optional[float] = None,
+                      spans: Sequence[BlockSpan] = (),
+                      highlight: Sequence[str] = (),
+                      highlight_keys: Optional[Collection[VariantKey]] = None
+                      ) -> None:
     """Panel a alone: every tag variant of the file over one interval.
 
     A tag table drawn without --block-id names no haplotype block, and panels b
@@ -1976,9 +2321,13 @@ def plot_region_panel(path: Path, tag_infos: Sequence[TagVariant],
     panel and carries no panel letter: a lone 'a' would only send the reader
     looking for the neighbours it does not have.
 
-    The rows are paid for exactly as on the three-panel page (see
-    overview_geometry), so an exon box, an arrowhead and a gene name come out at
-    the size they have always had and the two pages can be printed side by side.
+    The page measures itself (see region_geometry): unlike the three-panel page
+    there is nothing above or below it to keep a size for, so it pays for its own
+    rows and is held between 1.8 in and 8.6 in. When the table names blocks, one
+    span track per packed block goes between the tag stems and the first gene
+    row, and the summary line counts blocks and variants together; the blocks
+    named by --highlight-block keep the accent hue while the rest of the page is
+    drawn as their background.
     """
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
@@ -1988,26 +2337,50 @@ def plot_region_panel(path: Path, tag_infos: Sequence[TagVariant],
         "savefig.dpi": 300,
     })
     tracks = gene_tracks(exons, region_start, region_end)
-    n_tracks = max((track.row for track in tracks), default=-1) + 1
-    geometry = overview_geometry(n_tracks)
-    usable = (plt.rcParams["figure.subplot.top"]
-              - plt.rcParams["figure.subplot.bottom"])
-    # height_ratios[0] is already the band a panel a of this many rows gets on
-    # the three-panel page, so this page is that band and nothing else: one row
-    # keeps the size it has always been drawn at, and every extra row has already
-    # bought its own row period there.
-    height = geometry.height_ratios[0]
-    if n_tracks > 1:
-        log(f"Panel a: {n_tracks} gene track rows, page grown to {height / usable:.2f} in.")
+    n_gene_tracks = max((track.row for track in tracks), default=-1) + 1
+    packed = pack_block_spans(spans, region_start, region_end)
+    n_block_tracks = max((span.row for span in packed), default=-1) + 1
+    geometry = region_geometry(n_gene_tracks, n_block_tracks, bool(exons))
+    log(f"Region page: {n_gene_tracks} gene track row(s), {n_block_tracks} block "
+        f"span track row(s), {geometry.figure_height:.2f} in tall.")
 
-    figure = plt.figure(figsize=(8.0, height / usable))
-    ax_a = figure.add_subplot(111)
+    # A fixed canvas in inches and no bbox_inches="tight": the height the rows
+    # asked for is the page, so the margins are not cropped back and no row loses
+    # the size the geometry gave it.
+    figure = plt.figure(figsize=(SINGLE_PANEL_WIDTH_IN, geometry.figure_height))
+    ax_a = figure.add_axes([
+        SINGLE_PANEL_LEFT_IN / SINGLE_PANEL_WIDTH_IN,
+        SINGLE_PANEL_XLABEL_IN / geometry.figure_height,
+        ((SINGLE_PANEL_WIDTH_IN - SINGLE_PANEL_LEFT_IN - SINGLE_PANEL_RIGHT_IN)
+         / SINGLE_PANEL_WIDTH_IN),
+        geometry.axes_height / geometry.figure_height,
+    ])
+
+    colours: Optional[List[str]] = None
+    summary: Optional[str] = None
+    if packed and tag_infos:
+        # One line counts both tracks, so the reader sees what the bar track and
+        # the lollipops above it are: the blocks of the file, the variants drawn.
+        tag_span = int(max(tag.pos for tag in tag_infos)
+                       - min(tag.pos for tag in tag_infos) + 1)
+        summary = (f"Haplotype blocks (n={len(packed)}), tag variants "
+                   f"(n={len(tag_infos)}, span {tag_span:,} bp)")
+        if highlight:
+            chosen = highlight_keys or set()
+            colours = [COLOUR_ACCENT if tag.key in chosen else COLOUR_MUTED
+                       for tag in tag_infos]
+
     scale = position_axis(region_end - region_start + 1)
     _panel_gene(ax_a, tag_infos, exons, region_start, region_end, chrom, scale,
                 recomb_positions, recomb_rates, recomb_ymax,
-                tracks=tracks, track_pitch=geometry.track_pitch)
+                tracks=tracks, track_pitch=GENE_TRACK_PITCH,
+                stem_foot=geometry.stem_foot, stem_top=geometry.stem_top,
+                y_top=geometry.y_top, bottom=geometry.bottom,
+                tag_colours=colours, summary=summary,
+                block_spans=packed, block_base=geometry.block_base,
+                block_pitch=geometry.block_pitch, highlight=highlight)
 
-    figure.savefig(path, bbox_inches="tight", pad_inches=0.02)
+    figure.savefig(path)
     plt.close(figure)
 
 
@@ -2291,6 +2664,49 @@ def _sample_count(an_values: Sequence[Optional[int]]) -> Optional[int]:
     return max(called) // 2 if called else None
 
 
+def region_window(args: argparse.Namespace, chrom: str, tag_start: int,
+                  tag_end: int, tags: Sequence[TagVariant]
+                  ) -> Tuple[int, int, List[GeneExon], Optional[np.ndarray],
+                             Optional[np.ndarray]]:
+    """Panel a's interval, with the exon BED and the genetic map sliced to it.
+
+    The interval is --region when it is given, otherwise the span of the tags
+    being drawn. Both files are re-read per window, because one run may ask for
+    several of them: every block of a merged table, and the region page beside
+    those blocks, draws its own interval.
+    """
+    region_start, region_end = tag_start, tag_end
+    if args.region is not None:
+        region_chrom, region_start, region_end = parse_region(args.region)
+        if region_chrom.lower() != chrom.lower():
+            sys.exit(f"[ERROR] --region contig '{region_chrom}' does not match "
+                     f"'{chrom}' in --tag-tsv.")
+        outside = [tag.pos for tag in tags if not region_start <= tag.pos <= region_end]
+        if outside:
+            warn(f"--region {args.region} excludes {len(outside)} of {len(tags)} tag "
+                 f"variant(s); those positions fall outside the plotted axis.")
+        log(f"Plotted interval: {chrom}:{region_start:,}-{region_end:,} "
+            f"({region_end - region_start + 1:,} bp) from --region.")
+
+    exons: List[GeneExon] = []
+    if args.gene_model is not None:
+        exons = load_gene_model(args.gene_model, chrom, region_start, region_end)
+        log(f"Gene model: {len(exons)} exon interval(s) from {args.gene_model}.")
+
+    recomb_positions: Optional[np.ndarray] = None
+    recomb_rates: Optional[np.ndarray] = None
+    if args.recomb_map is not None:
+        recomb_positions, recomb_rates = load_recomb_map(
+            args.recomb_map, chrom, region_start, region_end)
+        if recomb_positions.size:
+            mean_rate = interval_weighted_mean(recomb_positions, recomb_rates,
+                                               region_start, region_end)
+            log(f"Recombination: {recomb_positions.size} map point(s) from "
+                f"{args.recomb_map}; mean {mean_rate:.2f} cM/Mb over "
+                f"{chrom}:{region_start:,}-{region_end:,}.")
+    return region_start, region_end, exons, recomb_positions, recomb_rates
+
+
 def main() -> None:
     args = parse_args()
     if args.block_id is not None:
@@ -2330,6 +2746,21 @@ def main() -> None:
         log(f"Drawing {len(selected)} block(s) from {args.tag_tsv}: "
             f"{', '.join(str(block) for block, _ in selected)}.")
 
+    highlight = parse_block_ids(args.highlight_block)
+    if highlight:
+        if "block_id" not in table.index:
+            sys.exit(f"[ERROR] --highlight-block requires a block_id column in "
+                     f"{args.tag_tsv} (was it written without --all-blocks?).")
+        unknown_blocks = [name for name in highlight if name not in block_ids]
+        if unknown_blocks:
+            sys.exit(f"[ERROR] --highlight-block names no block of {args.tag_tsv}: "
+                     f"{', '.join(unknown_blocks)} (available: "
+                     f"{', '.join(block_ids)}).")
+        if args.block_id is not None and not args.region_overview:
+            warn("--highlight-block styles the region page only; the three-panel "
+                 "pages draw one block each and are left as they are, so it has "
+                 "no effect here.")
+
     # The FST table is block-independent apart from its per-block tag rows, so the
     # population list and the cohort sizes are collected here, once.
     fst_pops: List[str] = []
@@ -2352,7 +2783,7 @@ def main() -> None:
              "reference and NIPT cohorts.")
 
     args.out_prefix.parent.mkdir(parents=True, exist_ok=True)
-    for index, (block_id, block_rows) in enumerate(selected):
+    for block_id, block_rows in selected:
         tags, chrom, tag_start, tag_end = build_tag_variants(
             table, block_rows, allow_repeats=region_only)
         if region_only:
@@ -2367,44 +2798,18 @@ def main() -> None:
 
         # Panel a spans --region when given, otherwise the tag span of what is
         # being drawn; panel b keeps fetching only that span either way.
-        region_start, region_end = tag_start, tag_end
-        if args.region is not None:
-            region_chrom, region_start, region_end = parse_region(args.region)
-            if region_chrom.lower() != chrom.lower():
-                sys.exit(f"[ERROR] --region contig '{region_chrom}' does not match "
-                         f"'{chrom}' in --tag-tsv.")
-            outside = [tag.pos for tag in tags if not region_start <= tag.pos <= region_end]
-            if outside:
-                warn(f"--region {args.region} excludes {len(outside)} of {len(tags)} tag "
-                     f"variant(s); those positions fall outside the plotted axis.")
-            log(f"Plotted interval: {chrom}:{region_start:,}-{region_end:,} "
-                f"({region_end - region_start + 1:,} bp) from --region.")
-
-        # The exon BED and the genetic map are both sliced to the plotted interval,
-        # so they are read per block rather than once per run.
-        exons: List[GeneExon] = []
-        if args.gene_model is not None:
-            exons = load_gene_model(args.gene_model, chrom, region_start, region_end)
-            log(f"Gene model: {len(exons)} exon interval(s) from {args.gene_model}.")
-
-        recomb_positions: Optional[np.ndarray] = None
-        recomb_rates: Optional[np.ndarray] = None
-        if args.recomb_map is not None:
-            recomb_positions, recomb_rates = load_recomb_map(
-                args.recomb_map, chrom, region_start, region_end)
-            if recomb_positions.size:
-                mean_rate = interval_weighted_mean(recomb_positions, recomb_rates,
-                                                   region_start, region_end)
-                log(f"Recombination: {recomb_positions.size} map point(s) from "
-                    f"{args.recomb_map}; mean {mean_rate:.2f} cM/Mb over "
-                    f"{chrom}:{region_start:,}-{region_end:,}.")
+        region_start, region_end, exons, recomb_positions, recomb_rates = region_window(
+            args, chrom, tag_start, tag_end, tags)
 
         if region_only:
             # No block, so no block overview: panel a alone, then the next (and
             # only) selected entry -- which never comes, the union is one entry.
+            spans = block_spans(table, region_start, region_end)
             overview = Path(f"{args.out_prefix}.LD_FST.pdf")
             plot_region_panel(overview, tags, region_start, region_end, chrom,
-                              exons, recomb_positions, recomb_rates, args.recomb_ymax)
+                              exons, recomb_positions, recomb_rates, args.recomb_ymax,
+                              spans=spans, highlight=highlight,
+                              highlight_keys=tag_keys_of_blocks(table, highlight))
             log(f"Wrote {overview} (panel a only)")
             plt.close("all")
             continue
@@ -2475,13 +2880,12 @@ def main() -> None:
             warn(f"--fst-tsv has FST rows without af_ columns in --tag-tsv: "
                  f"{', '.join(orphan_pops)}.")
 
-        # One block keeps the plain prefix it has always had; several blocks are told
-        # apart by their id so that one run cannot overwrite the previous block.
-        if len(selected) == 1:
-            prefix = args.out_prefix
-        else:
-            named = block_id if block_id is not None else f"block{index + 1}"
-            prefix = Path(f"{args.out_prefix}.{named}")
+        # A named block puts its id in the file name, one block or ten: the page
+        # then says which block it is, and two runs cannot land on the same file.
+        # Only a run with no block at all (a table without a block_id column, or a
+        # merged table drawn without --block-id) has no id to give and keeps the
+        # plain prefix.
+        prefix = (args.out_prefix if block_id is None else Path(f"{args.out_prefix}.{block_id}"))
         overview = Path(f"{prefix}.LD_FST.pdf")
         plot_block_overview(overview, tags, r2, n_ref, n_nipt,
                             [tag.ref_af for tag in tags], [tag.nipt_af for tag in tags],
@@ -2505,6 +2909,30 @@ def main() -> None:
         # Both plotters close their own figure; this makes sure a block that stopped
         # early cannot leave one alive for the next.
         plt.close("all")
+
+    if args.region_overview:
+        if region_only:
+            log("--region-overview: this run already draws the region page, so no "
+                "second copy was written.")
+        elif not block_ids:
+            warn("--region-overview needs a block_id column in --tag-tsv; no region "
+                 "page was written.")
+        else:
+            # The region page is the union of every block, not a block: the same
+            # table read once more with repeats allowed, which is what a merged
+            # table's boundary variants are.
+            tags, chrom, tag_start, tag_end = build_tag_variants(
+                table, table.rows, allow_repeats=True)
+            region_start, region_end, exons, recomb_positions, recomb_rates = region_window(
+                args, chrom, tag_start, tag_end, tags)
+            overview = Path(f"{args.out_prefix}.Region_Overview.pdf")
+            plot_region_panel(overview, tags, region_start, region_end, chrom,
+                              exons, recomb_positions, recomb_rates, args.recomb_ymax,
+                              spans=block_spans(table, region_start, region_end),
+                              highlight=highlight,
+                              highlight_keys=tag_keys_of_blocks(table, highlight))
+            log(f"Wrote {overview} (region overview)")
+            plt.close("all")
 
 
 if __name__ == "__main__":
