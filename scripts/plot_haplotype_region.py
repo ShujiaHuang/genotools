@@ -71,16 +71,19 @@ A locus usually holds more than one gene, and two genes drawn on one baseline
 overprint each other's boxes, arrows and names until neither start nor end can
 be read. Panel a therefore stacks them the LocusZoom way: every named gene is a
 unit, units are sorted by their left edge and packed greedily into the first
-track row whose genes they do not overlap, and each gene draws its baseline,
-boxes, intron arrows and name across its own start and end only -- so two
-neighbours that do share a row stay as far apart as the BED puts them. The tag
-variant stems hang from one fixed line above the rows and never run down behind
-the boxes. The page grows by one row period per extra row -- 0.30 in (7.6 mm) of
-panel a, the height that holds an exon box plus the gene name under it -- and
-stops at 8.6 in (218 mm), under the 225 mm two-column limit. Panels b and c keep
-their own size, which is why a single-gene model looks exactly as it did. Rows
-whose fourth cell numbers a box (E1, exon_3) are not genes and stay on the first
-row, as a plain exon BED has always been drawn.
+track row whose genes they would not overprint, and each gene draws its
+baseline, boxes, intron arrows and name across its own start and end only -- so
+two neighbours that do share a row stay as far apart as the BED puts them. What
+a unit claims on its row is its interval, its widened exon box and its printed
+name together, so a cluster of 55-bp genes is stacked even though their BED
+intervals never touch. The tag-variant stems hang from one fixed line above the
+rows and never run down behind the boxes. The page grows by one row period per
+extra row -- 0.30 in (7.6 mm) of panel a, the height that holds an exon box
+plus the gene name under it -- and stops at 8.6 in (218 mm), under the 225 mm
+two-column limit. Panels b and c keep their own size, which is why a single-gene
+model looks exactly as it did. Rows whose fourth cell numbers a box (E1,
+exon_3) are not genes and stay on the first row, as a plain exon BED has always
+been drawn.
 
 The visual language is copied from analyze_haplotype_region.py: Paul Tol's
 colour-blind-safe blue/red/green palette, 8-pt bold lowercase panel letters
@@ -205,14 +208,23 @@ INTRON_ARROW_MARGIN = 0.006
 INTRON_ARROW_HALF_WIDTH = 0.006
 INTRON_ARROW_HALF_HEIGHT = 0.07
 
-# Panel a stacks genes the way LocusZoom does: two genes whose BED spans overlap
-# get a baseline each instead of overprinting one line, so neither box, arrow nor
-# name can be read as the other's. A gene then draws only across its own start
-# and end, which leaves the ground bare between two neighbours that do share a
-# row -- the gap between them is the gap their BED intervals give, so a reader can
-# see where one gene stops without a label having to say so. The page grows with
-# the rows while panels b and c keep the height they have at one row (see
-# overview_geometry).
+# Panel a stacks genes the way LocusZoom does: two genes that would overprint get
+# a baseline each instead of sharing one, so neither box, arrow nor name can be
+# read as the other's. A gene then draws only across its own start and end, which
+# leaves the ground bare between two neighbours that do share a row -- the gap
+# between them is the gap their BED intervals give, so a reader can see where one
+# gene stops without a label having to say so. The page grows with the rows while
+# panels b and c keep the height they have at one row (see overview_geometry).
+#
+# What a gene claims on its row is not just its BED interval. Its box is widened
+# to EXON_BOX_MIN_SPAN so an exon of a few dozen bp stays visible, and its name
+# hangs centred under the gene at 5.8 pt, which on the 183-mm page (panel a is
+# about 160 mm wide, so ~3.2 pt per character) comes to about
+# GENE_LABEL_CHAR_SPAN of the plotted span per character. Packing on the raw
+# interval alone therefore puts a cluster of 55-bp genes on one row and prints
+# their names on top of each other; the packing uses the union instead.
+EXON_BOX_MIN_SPAN = 0.006      # narrowest an exon box is drawn, span fraction
+GENE_LABEL_CHAR_SPAN = 0.007   # one character of a gene name, span fraction
 #
 # The tag-variant stems hang from one fixed rule whatever the track count: a
 # lollipop belongs to the top of panel a, above every gene row. Running the stems
@@ -223,12 +235,12 @@ INTRON_ARROW_HALF_HEIGHT = 0.07
 TAG_STEM_BOTTOM = 0.22          # foot of the tag-variant stems, panel units
 # Baseline-to-baseline distance of two track rows, in panel units. One row has
 # to hold an exon box (0.16 above its baseline) and the whole name printed under
-# it: the label's top is at -0.30 and its box -- the '→' glyph included -- falls
-# to about -0.48 at 5.8 pt. Two rows therefore need 0.48 of label plus 0.16 of
-# the next row's box, and 0.66 leaves them a hair apart even when a gene of the
-# row below sits directly under the name. This is the only number the rows are
-# spaced by -- the page buys exactly one row period of height per row, so every
-# row keeps the size a single-gene model has always been drawn at.
+# it: the label's top is at -0.30 and its box falls to about -0.48 at 5.8 pt. Two
+# rows therefore need 0.48 of label plus 0.16 of the next row's box, and 0.66
+# leaves them a hair apart even when a gene of the row below sits directly under
+# the name. This is the only number the rows are spaced by -- the page buys
+# exactly one row period of height per row, so every row keeps the size a
+# single-gene model has always been drawn at.
 GENE_TRACK_PITCH = 0.66         # baseline-to-baseline distance, panel units
 PANEL_A_TOP = 1.18              # top of panel a's data range
 PANEL_A_SINGLE_BOTTOM = -0.62   # bottom of panel a with a single labelled track
@@ -349,11 +361,11 @@ def parse_args() -> argparse.Namespace:
                              "numbered 1, 2, 3 by coordinate, so they read left to "
                              "right even when the file is not sorted. "
                              "Several genes in the window are stacked: genes whose "
-                             "BED intervals overlap are drawn on separate LocusZoom-"
-                             "style track rows and the page grows by about 8 mm "
-                             "per extra row. Each gene is drawn across its own "
-                             "start and end only, so genes that do share a row are "
-                             "separated by the gap the file gives.")
+                             "boxes and names would overprint each other are drawn on "
+                             "separate LocusZoom-style track rows and the page grows "
+                             "by about 8 mm per extra row. Each gene is drawn across "
+                             "its own start and end only, so genes that do share a "
+                             "row are separated by the gap the file gives.")
     parser.add_argument("--recomb-map", type=Path, default=None,
                         help="Genetic map drawn as a cM/Mb track on a right-hand "
                              "axis of panel a. A SHAPEIT5/GLIMPSE2 'pos chr cM' gmap "
@@ -1373,16 +1385,22 @@ class GeneTrack:
 
 def gene_tracks(exons: Sequence[GeneExon], region_start: int,
                 region_end: int) -> List[GeneTrack]:
-    """Pack every named gene into the first track row it does not overlap.
+    """Pack every named gene into the first track row it does not overprint.
 
     Track rows are the LocusZoom answer to a dense locus: two genes sharing one
     baseline run their boxes, arrows and names into each other, and the reader
     can no longer tell where one gene ends. Units are sorted by their left edge
-    and a row is reused only when the gene's own BED start lies past the end of
-    the last unit already on it, so two genes share a row exactly when their BED
-    intervals do not overlap -- and the gap between them is the one the file
-    gives, because each gene draws only across its own start..end. Rows are
-    numbered from 0, top first; the caller reads the count off max(row) + 1.
+    and a row is reused only when the gene's footprint -- the ground its
+    interval, its widened box and its name claim (see EXON_BOX_MIN_SPAN and
+    GENE_LABEL_CHAR_SPAN) -- begins at or past the end of the last unit already
+    on it, so two genes share a row exactly when nothing they draw would touch.
+    The unit packed is the footprint and not the raw BED interval: a cluster of
+    55-bp genes spread over a few hundred bp has intervals that never overlap,
+    yet at a 200-kb zoom their boxes and names are many pixels wide and print on
+    top of each other. Each gene still draws only across its own start..end, so
+    the bare ground between two neighbours on one row is the gap the file gives.
+    Rows are numbered from 0, top first; the caller reads the count off
+    max(row) + 1.
 
     An exon whose fourth BED cell names no gene stays off the packing and is
     drawn on row 0, which is what a plain 3- or 4-column BED has always looked
@@ -1402,15 +1420,34 @@ def gene_tracks(exons: Sequence[GeneExon], region_start: int,
 
     packed = sorted((unit for unit in units if not _is_exon_label(unit.name)),
                     key=lambda track: (track.start, track.end, track.name))
+
+    span = region_end - region_start + 1
+    box_min = max(span * EXON_BOX_MIN_SPAN, 1.0)
+
+    def footprint(track: GeneTrack) -> Tuple[float, float]:
+        """Left and right edge of the ground a unit claims on its row.
+
+        Both shapes panel a draws for a gene are wider than its interval when
+        the interval is short: the box is widened around the gene's centre to
+        stay visible, and the name hangs centred under that same centre. Their
+        union is what must not be shared with a neighbour.
+        """
+        centre = (track.start + track.end) / 2.0
+        half = max(track.end - track.start + 1, box_min) / 2.0
+        half = max(half, len(track.name) * GENE_LABEL_CHAR_SPAN * span / 2.0)
+        return centre - half, centre + half
+
     row_ends: List[float] = []
     for track in packed:
-        row = next((index for index, end in enumerate(row_ends)
-                    if track.start > end), None)
+        left, right = footprint(track)
+        # Touching counts as fitting: a box that ends exactly where the next
+        # begins is still readable, which is the rule the interval packing had.
+        row = next((index for index, end in enumerate(row_ends) if left >= end), None)
         if row is None:
             row = len(row_ends)
-            row_ends.append(track.end)
+            row_ends.append(right)
         else:
-            row_ends[row] = track.end
+            row_ends[row] = max(row_ends[row], right)
         track.row = row
     return sorted(units, key=lambda track: (track.row, track.start, track.end, track.name))
 
@@ -1492,17 +1529,17 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
                 track_pitch: float = GENE_TRACK_PITCH) -> None:
     """Panel a: a LocusZoom-style gene track over the tag-variant positions.
 
-    Genes whose BED spans overlap are stacked on baselines of their own (see
-    gene_tracks): every gene draws its baseline, exon boxes, intron arrows and
-    name across its own start..end only, on the row the packing gave it, so two
-    neighbours that do share a row are kept apart by the gap their intervals
-    leave instead of a rule joining them. A gene with no intron to mark its
-    direction points its own box the way the transcript runs instead of taking a
-    chevron on top of the box, so the shape says it and nothing is added to the
-    picture; the rule under such a gene stops at the shoulder of that nose, where
-    the stroke would otherwise show past the tip. The tag-variant stems stand on
-    their own fixed rule above every row, where the single-row panel has always
-    drawn them.
+    Genes whose boxes and names would overprint are stacked on baselines of
+    their own (see gene_tracks): every gene draws its baseline, exon boxes,
+    intron arrows and name across its own start..end only, on the row the
+    packing gave it, so two neighbours that do share a row are kept apart by the
+    gap their intervals leave instead of a rule joining them. A gene with no
+    intron to mark its direction points its own box the way the transcript runs
+    instead of taking a chevron on top of the box, so the shape says it and
+    nothing is added to the picture; the rule under such a gene stops at the
+    shoulder of that nose, where the stroke would otherwise show past the tip.
+    The tag-variant stems stand on their own fixed rule above every row, where
+    the single-row panel has always drawn them.
     The caller passes the tracks it already packed, because the row count is what
     sizes the page; without them they are packed here.
     """
@@ -1515,8 +1552,9 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     labelled = False
     span = region_end - region_start + 1
     # Short exons are invisible at 100-kb scale, so each box is widened around
-    # its true centre to stay legible in the schematic.
-    min_width = max(span * 0.006, 1.0)
+    # its true centre to stay legible in the schematic -- to the same width the
+    # packing reserved for it (EXON_BOX_MIN_SPAN).
+    min_width = max(span * EXON_BOX_MIN_SPAN, 1.0)
     boxes = [(exon, (exon.start + exon.end) / 2.0,
               max(exon.end - exon.start + 1, min_width)) for exon in exons]
     # The direction is settled before the rules: a box that points the way is at
