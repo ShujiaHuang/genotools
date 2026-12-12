@@ -1047,9 +1047,15 @@ def _panel_gene(ax, tag_infos: Sequence[TagVariant], exons: Sequence[GeneExon],
     pad = min(500.0, max((region_end - region_start + 1) * 0.02, 1.0))
     ax.set_xlim(region_start - pad, region_end + pad)
     # The negative space exists for the exon labels; with no label to print (no
-    # gene model, or every exon marked '.') there is nothing to reserve.
+    # gene model, or every exon marked '.') there is nothing to reserve -- but the
+    # bottom still has to stay below the boxes' own edge (-0.16), or the lower half
+    # of every box is clipped away.
     has_labels = any(exon[2] != LABEL_HIDDEN for exon in exons)
-    ax.set_ylim(-0.62 if has_labels else -0.05, 1.18)
+    if has_labels:
+        bottom = -0.62
+    else:
+        bottom = -0.20 if exons else -0.05
+    ax.set_ylim(bottom, 1.18)
     ax.set_yticks([])
     for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
