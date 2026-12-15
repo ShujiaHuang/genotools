@@ -39,9 +39,12 @@ What is written
 ---------------
 
 One row per block id found among the summaries. Each archaic sample seen gets
-two adjacent columns: <name>_pct keeps the summary's own Match_Pct string
-('97.96%', or NA when nothing was covered) and <name>_ratio spells the counts
-as ALT_Shared/Covered_Variants ('144/147', '0/0' when nothing was covered).
+two adjacent columns: <name>_pct keeps the summary's Match_Pct string with its
+raw counts appended as Match_Pct(ALT_Shared/Covered_Variants) ('97.96%(144/147)',
+'NA(0/0)' when nothing was covered, NA when the sample is absent from the
+summary), and <name>_ratio is the computed ALT_Shared/Covered_Variants
+proportion as a four-decimal number ('0.9796', '0' when nothing was covered,
+NA when the sample is absent from the summary).
 The samples keep the order in which the summaries first name them.
 
 archaic_class is a coarse, purely objective filter, applied in this order:
@@ -173,6 +176,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def _clean(value: object) -> str:
     if value is None:
         return ""
+
     return str(value).strip()
 
 
@@ -213,30 +217,37 @@ def expand_paths(patterns: Sequence[str]) -> List[Path]:
         text = token.strip()
         if not text:
             continue
+        
         path = Path(text).expanduser()
         if any(char in text for char in "*?["):
-            candidates = [Path(match) for match in
-                          sorted(glob.glob(str(path), recursive=True))]
+            candidates = [Path(match) for match in sorted(glob.glob(str(path), recursive=True))]
             if not candidates:
                 warn(f"--archaic-pattern {text} matches no file.")
+                
         elif path.is_dir():
             candidates = sorted(path.rglob("*.summary.txt"))
             if not candidates:
                 warn(f"--archaic-pattern {path} holds no *.summary.txt file.")
+
         elif path.is_file():
             candidates = [path]
+            
         else:
             candidates = []
             warn(f"--archaic-pattern {text} is neither a file, a directory "
                  f"nor a glob that matches one.")
+            
         for candidate in candidates:
             if not candidate.is_file():
                 continue
+            
             key = candidate.resolve()
             if key in seen:
                 continue
+            
             seen.add(key)
             found.append(candidate)
+    
     return found
 
 
@@ -246,6 +257,7 @@ def block_of(path: Path) -> str:
     if match is None:
         fail(f"{path} does not end in .Block_<n>.summary.txt, so no block id "
              f"can be read from its name.")
+        
     return match.group(1)
 
 
@@ -260,6 +272,7 @@ def read_table(path: Path, required: Sequence[str]) -> pd.DataFrame:
         frame = pd.read_csv(path, sep="\t", dtype=str, na_filter=False)
     except (OSError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
         fail(f"{path} could not be read as a TSV ({error}).")
+        
     missing = [name for name in required if name not in frame.columns]
     if missing:
         fail(f"{path} has no column(s) {', '.join(missing)}; header: "
@@ -283,12 +296,14 @@ def read_archaic(paths: Sequence[Path]):
             warn(f"{path} names {block}, which an earlier file already "
                  f"supplied; the first one is kept.")
             continue
+        
         frame = read_table(path, SUMMARY_COLUMNS)
         order.append(block)
 
         stated = ""
         if "block_id" in frame.columns and len(frame):
             stated = _clean(frame["block_id"].iloc[0])
+            
         if stated and stated != block:
             warn(f"{path} is named {block} but its block_id column says "
                  f"{stated}; the name is used.")
@@ -298,33 +313,37 @@ def read_archaic(paths: Sequence[Path]):
             parsed = _int(value)
             if parsed is None:
                 continue
+            
             if total is None:
                 total = parsed
+            
             elif parsed != total:
                 warn(f"{path} states Total_Variants {total} and {parsed}; "
                      f"{total} is kept.")
+                
         if total is None:
             warn(f"{path} states no readable Total_Variants; "
                  f"total_archaic_vars is written as {NA}.")
+            
         totals[block] = total
-
         taken: Dict[str, Tuple[int, int, str]] = {}
         for record in frame.to_dict("records"):
             name = _clean(record.get("Archaic"))
             if not name:
                 warn(f"{path} has a row without an Archaic name; row skipped.")
                 continue
+            
             if name in taken:
-                warn(f"{path} names {name} twice for {block}; the first row is "
-                     f"kept.")
+                warn(f"{path} names {name} twice for {block}; the first row is kept.")
                 continue
+            
             covered = _int(record.get("Covered_Variants"))
             shared = _int(record.get("ALT_Shared"))
             pct = _clean(record.get("Match_Pct")) or NA
-            taken[name] = (0 if covered is None else covered,
-                           0 if shared is None else shared, pct)
+            taken[name] = (0 if covered is None else covered, 0 if shared is None else shared, pct)
             if name not in samples_order:
                 samples_order.append(name)
+                
         samples_by_block[block] = taken
     return samples_by_block, totals, order, samples_order
 
@@ -336,9 +355,9 @@ def read_blocks(path: Path) -> pd.DataFrame:
     duplicated = frame["block_id"].duplicated()
     if duplicated.any():
         names = sorted(set(frame.loc[duplicated, "block_id"]))
-        warn(f"{path} lists {', '.join(names)} more than once; the first row "
-             f"of each is kept.")
+        warn(f"{path} lists {', '.join(names)} more than once; the first row of each is kept.")
         frame = frame.loc[~duplicated]
+        
     return frame
 
 
@@ -353,18 +372,19 @@ def aggregate_eqtl(path: Path) -> Dict[str, Dict[str, object]]:
     frame = frame.assign(block_id=frame["block_id"].map(_clean),
                          eqtl_gene=frame["eqtl_gene"].map(_clean),
                          tissue=frame["tissue"].map(_clean))
+    
     aggregated: Dict[str, Dict[str, object]] = {}
     for block, group in frame.groupby("block_id", sort=False):
         if not block:
-            warn(f"{path} has {len(group)} row(s) without a block_id; they are "
-                 f"left out.")
+            warn(f"{path} has {len(group)} row(s) without a block_id; they are left out.")
             continue
+        
         pairs: List[Tuple[float, int, str]] = []
         for index, record in enumerate(group.to_dict("records")):
             p_value = _float(record.get("pValue"))
             pairs.append((float("inf") if p_value is None else p_value, index,
-                          _clean(record.get("eqtl_gene")),
-                          _clean(record.get("pValue"))))
+                          _clean(record.get("eqtl_gene")), _clean(record.get("pValue"))))
+            
         pairs.sort()
         genes: List[str] = []
         min_p = NA
@@ -373,13 +393,15 @@ def aggregate_eqtl(path: Path) -> Dict[str, Dict[str, object]]:
                 min_p = stated if _float(stated) is not None else NA
             if gene and gene not in genes:
                 genes.append(gene)
+                
         tissues = {name for name in group["tissue"] if name}
         aggregated[block] = {
             "v11_eqtl_rows": len(group),
             "v11_eqtl_tissues": len(tissues),
             "v11_min_p": min_p,
-            "v11_eqtl_genes": ";".join(genes) if genes else NA,
+            "v11_eqtl_genes": ";".join(genes) if genes else NA
         }
+        
     return aggregated
 
 
@@ -387,18 +409,28 @@ def aggregate_eqtl(path: Path) -> Dict[str, Dict[str, object]]:
 # Derived columns
 # --------------------------------------------------------------------------- #
 
-def _ratio(sample: Optional[Tuple[int, int, str]]) -> str:
-    """ALT_Shared/Covered_Variants as the summary spells the two counts."""
+def _pct(sample: Optional[Tuple[int, int, str]]) -> str:
+    """Match_Pct with its ALT_Shared/Covered_Variants counts appended."""
     if sample is None:
         return NA
+    
+    return f"{sample[2]}({sample[1]}/{sample[0]})"
+
+
+def _ratio(sample: Optional[Tuple[int, int, str]]) -> str:
+    """ALT_Shared / Covered_Variants as a four-decimal proportion."""
+    if sample is None:
+        return NA
+    
     covered, shared = sample[0], sample[1]
-    return "0/0" if covered == 0 else f"{shared}/{covered}"
+    return "0" if covered == 0 else f"{shared/covered:.4f}"
 
 
 def _share(sample: Optional[Tuple[int, int, str]]) -> float:
     """ALT_Shared / Covered_Variants, 0.0 when nothing was covered."""
     if sample is None or sample[0] == 0:
         return 0.0
+    
     return sample[1] / sample[0]
 
 
@@ -406,16 +438,22 @@ def classify(taken: Dict[str, Tuple[int, int, str]]) -> str:
     """The first-pass label of a block's ALT sharing (rules in the docstring)."""
     if not taken or all(sample[0] == 0 for sample in taken.values()):
         return "Uncovered_in_Archaic"
+    
     ust = _share(taken.get(UST_ISHIM))
     neanderthal = max((_share(taken[name]) for name in NEANDERTHALS
                        if name in taken), default=0.0)
+    
     denisovan = _share(taken.get(DENISOVA))
+    
     if ust >= 0.50:
         return "Shared_with_Ust_Ishim"
+    
     if neanderthal >= 0.80 and ust == 0.0:
         return "Neanderthal_like"
+    
     if denisovan >= 0.50 and neanderthal < 0.20 and ust == 0.0:
         return "Denisovan_like"
+    
     return "No_clear_archaic_match"
 
 
@@ -427,6 +465,7 @@ def _span_kb(value: object) -> str:
 def _region(chrom: str, start: str, end: str) -> str:
     if not chrom or _int(start) is None or _int(end) is None:
         return NA
+    
     return f"{chrom}:{start}-{end}"
 
 
@@ -441,14 +480,14 @@ def build_report(samples_by_block, totals, order, samples_order,
     records = []
     for block in order:
         taken = samples_by_block[block]
-        record: Dict[str, object] = {"block_id": block,
-                                     "total_archaic_vars": totals[block]}
+        record: Dict[str, object] = {"block_id": block, "total_archaic_vars": totals[block]}
         for name in samples_order:
-            record[f"{name}_pct"] = (NA if name not in taken
-                                     else taken[name][2])
+            record[f"{name}_pct"] = _pct(taken.get(name))
             record[f"{name}_ratio"] = _ratio(taken.get(name))
+            
         record["archaic_class"] = classify(taken)
         records.append(record)
+        
     frame = pd.DataFrame(records)
 
     merged = frame.merge(blocks, on="block_id", how="left")
@@ -462,31 +501,31 @@ def build_report(samples_by_block, totals, order, samples_order,
     merged["span_kb"] = merged["span_bp"].map(_span_kb)
     merged["region_hg38"] = [
         _region(_clean(chrom), _clean(start), _clean(end))
-        for chrom, start, end in zip(merged["chrom"], merged["start"],
-                                     merged["end"])
+        for chrom, start, end in zip(merged["chrom"], merged["start"], merged["end"])
     ]
 
     columns = list(LEAD_COLUMNS)
     for name in samples_order:
         columns.extend([f"{name}_pct", f"{name}_ratio"])
+        
     columns.append("archaic_class")
-
     if eqtl is not None:
         defaults = {"v11_eqtl_rows": 0, "v11_eqtl_tissues": 0,
                     "v11_min_p": NA, "v11_eqtl_genes": NA}
+        
         for name in TAIL_COLUMNS:
-            merged[name] = [eqtl.get(block, {}).get(name, defaults[name])
-                            for block in merged["block_id"]]
+            merged[name] = [eqtl.get(block, {}).get(name, defaults[name]) for block in merged["block_id"]]
+
         columns.extend(TAIL_COLUMNS)
 
     if sort_by == "block_num":
-        numbers = merged["block_id"].str.extract(r"Block_(\d+)",
-                                                 expand=False)
+        numbers = merged["block_id"].str.extract(r"Block_(\d+)", expand=False)
         merged["_rank"] = pd.to_numeric(numbers, errors="coerce").fillna(-1)
         merged = merged.sort_values(["_rank", "block_id"], kind="stable")
     else:
         merged["_rank"] = pd.to_numeric(merged["start"], errors="coerce")
         merged = merged.sort_values("_rank", kind="stable", na_position="last")
+        
     merged = merged.drop(columns=["_rank"]).reset_index(drop=True)
     return merged.loc[:, columns].fillna(NA), unnamed
 
@@ -496,8 +535,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     paths = expand_paths(args.archaic_pattern)
     if not paths:
-        fail(f"--archaic-pattern {', '.join(args.archaic_pattern)} matches no "
-             f"*.summary.txt file.")
+        fail(f"--archaic-pattern {', '.join(args.archaic_pattern)} matches no *.summary.txt file.")
+        
     samples_by_block, totals, order, samples_order = read_archaic(paths)
     log(f"Read {len(paths)} summary file(s) for {len(order)} block(s); "
         f"archaic sample(s) in first-seen order: "
@@ -510,12 +549,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.eqtl_tsv:
         eqtl = aggregate_eqtl(Path(args.eqtl_tsv).expanduser())
         pairs = sum(int(value["v11_eqtl_rows"]) for value in eqtl.values())
-        log(f"--eqtl-tsv: {pairs} significant pair(s) over {len(eqtl)} "
-            f"block(s).")
+        log(f"--eqtl-tsv: {pairs} significant pair(s) over {len(eqtl)} block(s).")
 
-    report, unnamed = build_report(samples_by_block, totals, order,
-                                   samples_order, blocks, eqtl, args.sort_by)
-
+    report, unnamed = build_report(samples_by_block, totals, order, samples_order, blocks, eqtl, args.sort_by)
     output = Path(args.output).expanduser()
     try:
         report.to_csv(output, sep="\t", index=False, lineterminator="\n")
@@ -525,11 +561,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     label_counts: Dict[str, int] = {}
     for label in report["archaic_class"]:
         label_counts[label] = label_counts.get(label, 0) + 1
-    log("archaic_class: " + ", ".join(
-        f"{label}={count}" for label, count in sorted(label_counts.items())))
+        
+    log("archaic_class: " + ", ".join(f"{label}={count}" for label, count in sorted(label_counts.items())))
     log(f"Wrote {output} ({len(report)} row(s), {len(report.columns)} column(s); "
-        f"{len(order) - unnamed} of {len(order)} block(s) found in "
-        f"--blocks-tsv).")
+        f"{len(order) - unnamed} of {len(order)} block(s) found in --blocks-tsv).")
     return 0
 
 
