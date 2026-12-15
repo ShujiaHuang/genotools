@@ -102,6 +102,18 @@ Outputs (all prefixed by -o/--out-prefix):
   .all_haplotype_blocks.tsv   per-block carriers/AF summary (only with --all-blocks)
   .all_haplotype_tag_variants.tsv merged tag details with a leading block_id and the
                               same VEP columns (only with --all-blocks)
+  .ref.all_haplotype_blocks.dosage.tsv
+  .ref.all_haplotype_blocks.gt.tsv
+  .nipt.all_haplotype_blocks.dosage.tsv
+  .nipt.all_haplotype_blocks.gt.tsv
+                              sample x block matrices (only with --all-blocks, unless
+                              --no-sample-matrices): one row per sample in VCF order
+                              (QC-passing order for NIPT) and one column per block_id.
+                              dosage is the sum of the two haplotypes' tag dosages in
+                              [0, 2]; gt is the discrete copy count 0/1/2 at the
+                              0.80/0.20 cutoffs (--ambiguous-gt-policy decides a
+                              haplotype in [0.20, 0.80)). A block the cohort cannot
+                              score leaves its whole column NA, never 0.
 
 """
 
@@ -129,6 +141,19 @@ VEP_FIELDS = ("SYMBOL", "MANE", "MANE_SELECT", "Feature", "Consequence",
               "IMPACT", "HGVSc", "HGVSp", "CLIN_SIG")
 CORE_DOSAGE = 0.80
 PARTIAL_DOSAGE = 0.20
+# Per-queue sample x block matrices written under --all-blocks. The suffix chain
+# is ".{cohort}.all_haplotype_blocks.{metric}.tsv"; the column names carry only
+# the block_id because the file name already states the metric.
+MATRIX_COHORT_REF = "ref"
+MATRIX_COHORT_NIPT = "nipt"
+MATRIX_COHORT_SUFFIX = ".all_haplotype_blocks"
+MATRIX_DOSAGE_SUFFIX = ".dosage.tsv"
+MATRIX_GT_SUFFIX = ".gt.tsv"
+MATRIX_DOSAGE_DIGITS = 6
+MATRIX_CHUNK_ROWS = 4096
+# Indexed by call + 1 so that the -1 sentinel (unscorable block or ambiguous
+# haplotype under the default policy) maps to NA instead of 0.
+GT_TEXT = np.array(["NA", "0", "1", "2"], dtype="U2")
 
 VariantKey = Tuple[str, int, str, str]  # (chrom lower-cased, pos, ref, alt)
 
@@ -156,6 +181,7 @@ class CohortData:
     n_samples: int
     variants: Dict[VariantKey, VariantInfo]
     n_unphased: int = 0
+    sample_names: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -238,6 +264,15 @@ def parse_args() -> argparse.Namespace:
                              "table carrying a block_id column).")
     parser.add_argument("--min-block-size", type=int, default=10,
                         help="Minimum number of tag variants kept by --all-blocks (default: 10).")
+    parser.add_argument("--no-sample-matrices", action="store_true",
+                        help="With --all-blocks, skip the four per-queue sample x block "
+                             "dosage/gt matrices (written by default).")
+    parser.add_argument("--ambiguous-gt-policy", choices=("na", "round", "zero"),
+                        default="na",
+                        help="How the gt matrices treat a haplotype scoring in "
+                             "[0.20, 0.80): 'na' writes NA for the sample (default), "
+                             "'round' calls it 1 at >= 0.50 and 0 below, 'zero' calls "
+                             "it 0.")
     parser.add_argument("-o", "--out-prefix", required=True, type=Path,
                         help="Output prefix for the TSV tables.")
 
@@ -437,7 +472,8 @@ def load_ref_panel(path: Path, chrom: str, start: int, end: int,
     n_samples = len(vcf.header.samples)
     if n_samples == 0:
         sys.exit("[ERROR] --ref-vcf must contain samples (phased genotypes).")
-        
+    sample_names = tuple(vcf.header.samples)
+
     contig = resolve_contig(vcf.header, chrom, path)
 
     variants: Dict[VariantKey, VariantInfo] = {}
@@ -468,7 +504,7 @@ def load_ref_panel(path: Path, chrom: str, start: int, end: int,
                  f"{path}; check that --region uses the same contig name as the VCF header.")
 
     matrix = np.vstack(candidate_rows) if candidate_rows else np.zeros((0, 2 * n_samples), dtype=np.int8)
-    cohort = CohortData("reference", n_samples, variants, n_unphased)
+    cohort = CohortData("reference", n_samples, variants, n_unphased, sample_names)
     log(f"Reference panel: {n_samples:,} samples, {len(variants):,} biallelic variants in "
         f"{contig}:{start}-{end}; {len(candidate_infos):,} candidates with "
         f"{min_ac} <= AC <= {max_ac}.")
@@ -663,6 +699,9 @@ def load_nipt_panel(path: Path, chrom: str, start: int, end: int,
     if n_samples == 0:
         vcf.close()
         sys.exit("[ERROR] --nipt-vcf must contain samples (imputed genotypes).")
+    # Subsetting keeps the VCF header order, which is the column order of the
+    # haplotype matrix built below.
+    sample_names = tuple(vcf.header.samples)
 
     contig = resolve_contig(vcf.header, chrom, path)
 
@@ -689,7 +728,7 @@ def load_nipt_panel(path: Path, chrom: str, start: int, end: int,
             n_unphased += unphased
     vcf.close()
 
-    cohort = CohortData("NIPT", n_samples, variants, n_unphased)
+    cohort = CohortData("NIPT", n_samples, variants, n_unphased, sample_names)
     log(f"{label}: {n_samples:,} samples after subsetting, {len(variants):,} biallelic "
         f"variants in {contig}:{start}-{end}; {n_tag_found}/{len(tag_keys)} tag variants found.")
 
@@ -1115,6 +1154,163 @@ def write_block_summary(path: Path, rows: Sequence[Sequence[object]]) -> None:
         writer.writerows(rows)
 
 
+def block_sample_scores(tag_haplotypes: np.ndarray, policy: str
+                        ) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-sample dosage and discrete genotype of one block, fully vectorized.
+
+    ``tag_haplotypes`` is the (M, 2N) 0/1 tag matrix of one block. Each sample's
+    dosage is the tag allele count summed over its two haplotypes (0..2M), kept as
+    an integer count so the text matrix can be formatted through a lookup table.
+    The gt call uses the same per-haplotype cutoffs as carrier_stats(): a
+    haplotype scoring >= CORE_DOSAGE is a carrier (1), one below PARTIAL_DOSAGE
+    is not (0), and a haplotype in [PARTIAL_DOSAGE, CORE_DOSAGE) is resolved by
+    ``policy`` ("na" -> the whole sample is NA, "round" -> 1 at >= 0.50, "zero"
+    -> 0). Both arrays use -1 as the NA sentinel.
+    """
+    n_tags = tag_haplotypes.shape[0]
+    n_samples = tag_haplotypes.shape[1] // 2
+    if n_tags == 0:
+        return (np.full(n_samples, -1, dtype=np.int32),
+                np.full(n_samples, -1, dtype=np.int8))
+    counts = tag_haplotypes.sum(axis=0, dtype=np.int64).reshape(n_samples, 2)
+    dose_counts = counts.sum(axis=1).astype(np.int32)
+    scores = counts / float(n_tags)
+    hap_calls = np.full(scores.shape, -1, dtype=np.int8)
+    hap_calls[scores < PARTIAL_DOSAGE] = 0
+    hap_calls[scores >= CORE_DOSAGE] = 1
+    ambiguous = hap_calls < 0
+    if policy == "zero":
+        hap_calls[ambiguous] = 0
+        calls = hap_calls.sum(axis=1)
+    elif policy == "round":
+        hap_calls[ambiguous] = (scores[ambiguous] >= 0.5).astype(np.int8)
+        calls = hap_calls.sum(axis=1)
+    else:
+        calls = np.where(ambiguous.any(axis=1), -1, hap_calls.sum(axis=1))
+    return dose_counts, calls.astype(np.int8)
+
+
+def build_sample_matrices(block_ids: Sequence[str],
+                          block_haps: Sequence[np.ndarray],
+                          available: Sequence[bool],
+                          n_samples: int, policy: str
+                          ) -> Tuple[np.ndarray, np.ndarray, List[int]]:
+    """Stack one dosage-count column and one gt-call column per block.
+
+    A block the cohort cannot score (``available`` False, or zero tag rows) keeps
+    the -1 sentinel across its whole column, which is written as NA; it is never
+    written as a zero dosage.
+    """
+    n_blocks = len(block_ids)
+    dose = np.full((n_samples, n_blocks), -1, dtype=np.int32)
+    gt = np.full((n_samples, n_blocks), -1, dtype=np.int8)
+    tags_per_block: List[int] = []
+    for index, (haps, ok) in enumerate(zip(block_haps, available)):
+        n_tags = int(haps.shape[0]) if ok else 0
+        tags_per_block.append(n_tags)
+        if n_tags == 0:
+            continue
+        if haps.shape[1] != 2 * n_samples:
+            raise ValueError(f"block {block_ids[index]} carries {haps.shape[1] // 2} "
+                             f"samples, expected {n_samples}")
+        counts, calls = block_sample_scores(haps, policy)
+        dose[:, index] = counts
+        gt[:, index] = calls
+    return dose, gt, tags_per_block
+
+
+def write_sample_matrix(path: Path, sample_names: Sequence[str],
+                        block_ids: Sequence[str], dose_counts: np.ndarray,
+                        tags_per_block: Sequence[int], gt_calls: np.ndarray,
+                        as_gt: bool) -> None:
+    """Write one sample x block matrix, chunked to keep peak memory flat.
+
+    dosage cells are the integer tag counts divided by the block's tag count,
+    formatted through a per-block lookup table; gt cells are the 0/1/2 call text.
+    The -1 sentinel is always written as NA, so an unscorable block column is NA
+    for every sample rather than a misleading zero. Sample IDs come straight from
+    the VCF header, which cannot hold tabs or newlines.
+    """
+    n_samples = len(sample_names)
+    lookups: List[Optional[np.ndarray]] = []
+    if not as_gt:
+        for n_tags in tags_per_block:
+            if n_tags > 0:
+                lookups.append(np.asarray(
+                    [f"{count / n_tags:.{MATRIX_DOSAGE_DIGITS}f}"
+                     for count in range(2 * n_tags + 1)], dtype="U9"))
+            else:
+                lookups.append(None)
+
+    with open(path, "w", newline="") as handle:
+        handle.write("\t".join(["sample_id", *block_ids]) + "\n")
+        for start in range(0, n_samples, MATRIX_CHUNK_ROWS):
+            stop = min(start + MATRIX_CHUNK_ROWS, n_samples)
+            if as_gt:
+                table = GT_TEXT[gt_calls[start:stop].astype(np.int16) + 1]
+            else:
+                table = np.full((stop - start, len(block_ids)), "NA", dtype="U9")
+                chunk = dose_counts[start:stop]
+                for index, lookup in enumerate(lookups):
+                    if lookup is None:
+                        continue
+                    values = chunk[:, index]
+                    valid = values >= 0
+                    table[valid, index] = lookup[values[valid]]
+            handle.writelines(
+                "\t".join((sample_names[start + offset], *table[offset])) + "\n"
+                for offset in range(stop - start)
+            )
+
+
+def write_block_sample_matrices(out_prefix: Path,
+                                block_ids: Sequence[str],
+                                ref_cohort: CohortData,
+                                ref_haps: Sequence[np.ndarray],
+                                nipt_cohort: CohortData,
+                                nipt_haps: Sequence[np.ndarray],
+                                nipt_available: Sequence[bool],
+                                policy: str) -> List[Path]:
+    """Write the four per-queue, per-metric sample x block matrices."""
+    written: List[Path] = []
+    queues = (
+        (MATRIX_COHORT_REF, ref_cohort, ref_haps,
+         [True] * len(block_ids)),
+        (MATRIX_COHORT_NIPT, nipt_cohort, nipt_haps, nipt_available),
+    )
+    for cohort_key, cohort, haps, available in queues:
+        sample_names = cohort.sample_names
+        if len(sample_names) != cohort.n_samples:
+            raise ValueError(f"{cohort.label}: {len(sample_names)} sample name(s) "
+                             f"for {cohort.n_samples} sample(s)")
+        dose, gt, tags_per_block = build_sample_matrices(
+            block_ids, haps, available, cohort.n_samples, policy)
+        na_blocks = sum(1 for n_tags in tags_per_block if n_tags == 0)
+        ambiguous_na = int(((gt < 0) & (dose >= 0)).sum())
+        dose_path = Path(f"{out_prefix}.{cohort_key}{MATRIX_COHORT_SUFFIX}"
+                         f"{MATRIX_DOSAGE_SUFFIX}")
+        gt_path = Path(f"{out_prefix}.{cohort_key}{MATRIX_COHORT_SUFFIX}"
+                       f"{MATRIX_GT_SUFFIX}")
+        write_sample_matrix(dose_path, sample_names, block_ids, dose, tags_per_block,
+                            gt, as_gt=False)
+        write_sample_matrix(gt_path, sample_names, block_ids, dose, tags_per_block,
+                            gt, as_gt=True)
+        log(f"Wrote {dose_path} ({cohort.n_samples:,} sample(s) x {len(block_ids)} "
+            f"block(s); {na_blocks} block(s) NA for this cohort)")
+        log(f"Wrote {gt_path} ({cohort.n_samples:,} sample(s) x {len(block_ids)} "
+            f"block(s); {na_blocks} block(s) NA for this cohort"
+            + (f", {ambiguous_na:,} sample(s) written as NA under "
+               f"--ambiguous-gt-policy {policy}" if ambiguous_na else "") + ")")
+        written.extend((dose_path, gt_path))
+
+    if ref_cohort.n_unphased or nipt_cohort.n_unphased:
+        warn("Sample matrices inherit the unphased allele order of the VCF: reference "
+             f"{ref_cohort.n_unphased:,} unphased candidate genotype(s), NIPT (all "
+             f"blocks) {nipt_cohort.n_unphased:,} unphased tag genotype(s); their "
+             "dosage and gt calls follow the stored allele order, as warned above.")
+    return written
+
+
 def _fst_row(block_id: str, variant_set: str, result: FstResult, pop: str,
              n_ref: int, n_kgp: int) -> Dict[str, object]:
     """One fst_summary.tsv record; region-wide rows carry ALL_BLOCK_ID."""
@@ -1396,10 +1592,15 @@ def main() -> None:
 
     block_tag_tables: List[Tuple[str, Sequence[VariantInfo], np.ndarray]] = []
     block_summary_rows: List[List[object]] = []
+    block_ids: List[str] = []
+    ref_block_haps: List[np.ndarray] = []
+    nipt_block_haps: List[np.ndarray] = []
+    nipt_block_available: List[bool] = []
+    block_nipt_cohort: CohortData = nipt_cohort
     if blocks:
         # One extra NIPT pass over the union of block tags instead of one pass per
         # block; load_nipt_panel returns rows in the order of the keys it is given.
-        _, block_haplotypes, _ = load_nipt_panel(
+        block_nipt_cohort, block_haplotypes, _ = load_nipt_panel(
             args.nipt_vcf, chrom, region_start, region_end, clean_samples, block_keys,
             label="NIPT cohort (all blocks)")
         
@@ -1409,8 +1610,14 @@ def main() -> None:
             block_hap_ref = candidate_hap[indices]
             block_r2 = r2[np.ix_(indices, indices)]
             stats_ref_block = carrier_stats(block_hap_ref)
-            block_hap_nipt = block_haplotypes[[block_key_index[info.key]
-                                              for info in block_infos]]
+            row_ids = [block_key_index[info.key] for info in block_infos]
+            if row_ids == list(range(row_ids[0], row_ids[0] + len(row_ids))):
+                # Blocks are disjoint and fill block_keys in this exact order, so
+                # the per-block rows are a view instead of a copy of the union
+                # (the sample matrices keep every block's rows alive).
+                block_hap_nipt = block_haplotypes[row_ids[0]:row_ids[0] + len(row_ids)]
+            else:
+                block_hap_nipt = block_haplotypes[row_ids]
             n_found_block = sum(1 for info in block_infos
                                 if info.key in nipt_cohort.variants)
             block_nipt_coverage.append((block_id, n_found_block, len(block_infos)))
@@ -1435,6 +1642,10 @@ def main() -> None:
                 row.append(_format_float(float(np.mean(values)), 6) if values else "NA")
             block_summary_rows.append(row)
             block_tag_tables.append((block_id, block_infos, block_r2))
+            block_ids.append(block_id)
+            ref_block_haps.append(block_hap_ref)
+            nipt_block_haps.append(block_hap_nipt)
+            nipt_block_available.append(n_found_block > 0)
             log(f"{block_id}: {len(block_infos)} tag variants, "
                 f"{block_infos[0].chrom}:{block_start:,}-{block_end:,} "
                 f"({block_end - block_start + 1:,} bp); reference "
@@ -1463,6 +1674,11 @@ def main() -> None:
                               kgp_counts, pop_columns, vep_annotations)
         log(f"Wrote {block_summary_table} ({len(block_summary_rows)} block(s))")
         log(f"Wrote {block_tag_table}")
+        if not args.no_sample_matrices:
+            write_block_sample_matrices(
+                out_prefix, block_ids, ref_cohort, ref_block_haps,
+                block_nipt_cohort, nipt_block_haps, nipt_block_available,
+                args.ambiguous_gt_policy)
 
     log(f"Wrote {tag_table}")
     log(f"Wrote {fst_table}")
