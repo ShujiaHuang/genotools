@@ -40,6 +40,16 @@ endpoint's own schema has no such field, and maf01 of /dataset/variant is a
 truncation flag, not a frequency). The ``maf`` column is kept for the table's
 shape and written as NA; a warning says so once per run.
 
+The gencode_id column. Both sources name a gene twice: by the symbol
+``geneSymbol`` carries and by the GENCODE id ``gencodeId`` carries. The symbol
+is the readable name, but it is also the field that moves between releases -- a
+locus stored as RP11-80H5.9 in v8 is KIF20B in v11, and the KLLN of v8 is part
+of PTEN in v11 -- while several v11 genes have no symbol at all and carry their
+bare id as gene_name. The gencode_id column therefore prints the id beside the
+symbol, so that two runs can be joined on the id instead of the name. A release
+keeps its GENCODE version (ENSG00000152778.10) in this column; a Portal record
+is printed as the endpoint sends it.
+
 A run whose every request failed still writes its (empty) table, but exits
 non-zero, so an outage cannot be read as a locus without eQTL.
 
@@ -101,9 +111,9 @@ LOCAL_BATCH_ROWS = 200000  # rows decoded per parquet batch
 FOCUS_GENES = ("KLLN", "PTEN", "RNLS", "IFIT2", "IFIT3")
 
 OUTPUT_COLUMNS = ("block_id", "chrom", "pos", "rsid", "ref", "alt",
-                  "input_symbol", "eqtl_gene", "tissue", "aligned_nes",
-                  "alt_regulation", "pValue", "threshold", "maf",
-                  "allele_status")
+                  "input_symbol", "eqtl_gene", "gencode_id", "tissue",
+                  "aligned_nes", "alt_regulation", "pValue", "threshold",
+                  "maf", "allele_status")
 REQUIRED_COLUMNS = ("chrom", "pos", "ref", "alt")
 MISSING_TOKENS = ("", ".", "na", "nan", "n/a", "none")
 
@@ -140,9 +150,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="Comma-separated block ids to query, or 'all' for "
                              "every row of the table (default: "
                              "Block_01,Block_02).")
-    parser.add_argument("--dataset", default="gtex_v8",
-                        help="GTEx dataset id, e.g. gtex_v8 or gtex_v10 "
-                             "(default: gtex_v8). Unused with --gtex-dir.")
+    parser.add_argument("--dataset", default="gtex_v11",
+                        help="GTEx dataset id, (default: gtex_v11). Unused with --gtex-dir.")
     parser.add_argument("--gtex-dir", default=None,
                         help="A downloaded GTEx release to read instead of the "
                              "Portal, e.g. the unpacked "
@@ -491,6 +500,7 @@ def collect_hits(records, rows_by_variant: dict, rows_by_rsid: dict,
             counters["malformed"] += 1
             continue
         gene = _clean(record.get("geneSymbol")) or NA
+        gencode = _clean(record.get("gencodeId")) or NA
         tissue = _clean(record.get("tissueSiteDetailId")) or NA
         maf = _float(record.get("maf"))
         threshold = _float(record.get("pvalNominalThreshold"))
@@ -513,6 +523,7 @@ def collect_hits(records, rows_by_variant: dict, rows_by_rsid: dict,
                 "alt": row["alt"],
                 "input_symbol": row["symbol"],
                 "eqtl_gene": gene,
+                "gencode_id": gencode,
                 "tissue": tissue,
                 "aligned_nes": aligned_nes,
                 "alt_regulation": _regulation(aligned_nes),
@@ -645,7 +656,9 @@ def _release_record(variant, gene, symbol, tissue, slope, p_value, maf,
     The alignment below reads variantId, geneSymbol, tissueSiteDetailId, nes,
     pValue and maf, so a release row is brought to those names once and the
     direction rules are then literally the same code for both sources.
-    pvalNominalThreshold rides along for the output's threshold column.
+    pvalNominalThreshold rides along for the output's threshold column, and
+    gencodeId is the pair's gene_id exactly as the release stores it -- GENCODE
+    version included -- which the output prints so two runs can be joined on it.
     """
     return {"variantId": variant, "snpId": "",
             "geneSymbol": symbol or gene, "gencodeId": gene,
@@ -665,12 +678,12 @@ def fetch_eqtl_local(directory: str, ids, tissues=None):
     records, so one alignment path serves the two sources.
     """
     parquet_files, text_files, egenes = release_files(directory)
-    chosen = ({name.strip().lower() for name in tissues if name.strip()}
-              if tissues else None)
+    chosen = ({name.strip().lower() for name in tissues if name.strip()} if tissues else None)
     symbols, thresholds = load_egenes(egenes, chosen)
     wanted = sorted({_clean(variant) for variant in ids if _clean(variant)})
     if not wanted:
         return [], 0, 0
+    
     keep = set(wanted)
     records, failures, files = [], 0, 0
 
@@ -681,12 +694,14 @@ def fetch_eqtl_local(directory: str, ids, tissues=None):
             tissue = _tissue_of(path)
             if chosen is not None and tissue.lower() not in chosen:
                 continue
+            
             files += 1
             try:
                 batches = parquet.ParquetFile(path).iter_batches(
                     batch_size=LOCAL_BATCH_ROWS,
                     columns=["phenotype_id", "variant_id", "af",
                              "pval_nominal", "slope"])
+                
                 for batch in batches:
                     mask = compute.is_in(batch.column("variant_id"),
                                         value_set=lookup)
@@ -701,6 +716,7 @@ def fetch_eqtl_local(directory: str, ids, tissues=None):
                             tissue, item.get("slope"), item.get("pval_nominal"),
                             None if af is None else min(af, 1.0 - af),
                             release_threshold(thresholds, tissue, gene)))
+                        
             except (OSError, pa.ArrowInvalid, pa.ArrowNotImplementedError) as error:
                 warn(f"{path} could not be read ({error}); tissue skipped.")
                 failures += 1
@@ -710,6 +726,7 @@ def fetch_eqtl_local(directory: str, ids, tissues=None):
         tissue = _tissue_of(path)
         if chosen is not None and tissue.lower() not in chosen:
             continue
+        
         files += 1
         try:
             with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
@@ -741,6 +758,7 @@ def write_hits(path: str, hits) -> None:
         handle = open(path, "w", newline="", encoding="utf-8")
     except OSError as error:
         fail(f"cannot write --out-tsv {path}: {error}")
+        
     with handle:
         writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
         writer.writerow(OUTPUT_COLUMNS)
@@ -748,7 +766,8 @@ def write_hits(path: str, hits) -> None:
             writer.writerow([
                 hit["block_id"], hit["chrom"], hit["pos"], hit["rsid"],
                 hit["ref"], hit["alt"], hit["input_symbol"], hit["eqtl_gene"],
-                hit["tissue"], f"{hit['aligned_nes']:.6g}", hit["alt_regulation"],
+                hit["gencode_id"], hit["tissue"],
+                f"{hit['aligned_nes']:.6g}", hit["alt_regulation"],
                 f"{hit['p_value']:.6g}",
                 NA if hit["threshold"] is None else f"{hit['threshold']:.6g}",
                 hit["maf"], hit["allele_status"],
@@ -782,6 +801,15 @@ def summarise(hits, rows, n_variants: int, dataset: str, out_path: str,
                  f"(p={worst['p_value']:.3g} > {worst['threshold']:.3g}); the "
                  f"pairs and the eGenes tables of --gtex-dir may come from "
                  f"different releases.")
+    # A release may name a gene by its bare ENSG id, and then eqtl_gene is that
+    # id; the count says how much of the table is read that way, so a reader who
+    # joins two runs knows to join on gencode_id.
+    unlabeled = sum(1 for hit in hits if hit["eqtl_gene"].upper().startswith("ENSG"))
+    if unlabeled:
+        log(f"Gene ids: {unlabeled} of {len(hits)} record(s) carry no gene "
+            f"symbol (eqtl_gene shows the ENSG id); gencode_id is the id to "
+            f"join on across releases.")
+
     log(f"Wrote {out_path}")
     log("Focus genes (aligned hits and smallest pValue):")
     for gene in FOCUS_GENES:
