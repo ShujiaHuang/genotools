@@ -35,8 +35,9 @@ Inputs
     so it stays in scientific notation) and v11_eqtl_genes (distinct symbols,
     smallest p first, joined by ';'). A block without a pair gets 0, 0, NA, NA.
 
-What is written
----------------
+
+Outputs
+-------
 
 One row per block id found among the summaries. Each archaic sample seen gets
 two adjacent columns: <name>_pct keeps the summary's Match_Pct string with its
@@ -72,8 +73,6 @@ python3 merge_archaic_block_report.py \
   --eqtl-tsv haplotype_pad4Mb/bigcsII.gtex_v11_eqtl.tsv \
   -o haplotype_pad4Mb/bigcsII.archaic_block_report.tsv
 
-Requires pandas (pip install pandas); every other import is the standard
-library. The run's summary goes to stderr, so stdout stays free for piping.
 """
 
 import argparse
