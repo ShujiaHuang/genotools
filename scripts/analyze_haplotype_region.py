@@ -26,19 +26,18 @@ the same contig name as --region: comparisons are case-insensitive, but the
 'chr' prefix is never added or removed.
 
 
-
 重要注意事项备忘录
 ---------------
 
-## haplotype_row 代码的实际处理逻辑:
+## haplotype_row 代码的处理逻辑:
 
 - 样本 i 的 `GT[0]` 写入第 2i 列、`GT[1]` 写入第 2i+1 列；
 - 缺失等位按 0 (REF) 处理;
 - 未定相只累加计数，不改变行为。
 
-## 依赖单倍型的输出：未定相时不可信
+## 依赖单倍型的输出：未 phased 时不可信
 
-1. **LD 与 tag 选择**。pairwise_r2 把 2N 列当作 2N 条真实染色体算 Pearson r²。若参考 VCF 未定相，`GT[0]/GT[1]` 只是存储顺序：
+1. **LD 与 tag 选择**。pairwise_r2 把 2N 列当作 2N 条真实染色体算 Pearson r²。若参考 VCF 未 phased, 则 `GT[0]/GT[1]` 只是存储顺序：
    - 如果某批位点在所有样本里都写成 `0/1`，真实无 LD 的位点会被算成 r²≈1;
    - 反之真实连锁关系也会被打散。
    
@@ -46,33 +45,26 @@ the same contig name as --region: comparisons are case-insensitive, but the
 
 2. **携带者与单倍型频率**。carrier_stats 先把每个 tag 的 0/1 在“每条单倍型”上取平均，再以 0.80 判完整携带、0.20 起判 partial, 并按 `pairs = scores.reshape(-1, 2)` 分 HOM/HET。
 
-未定相时:
+未 phased 时:
    - 若各杂合位点存储顺序恰好一致, HET 样本会碰巧表现为 `0|1`，结果看似正确；
    - 只要顺序在不同位点间不一致, ALT 剂量被摊到两条“伪单倍型”，每条都低于 0.80, **真实完整携带者会被降为 partial 或直接不计为携带者**。
    
 因此 `ref_carriers`/`ref_hap_freq`、`nipt_carriers`/`nipt_hap_freq`（含 `--all-blocks` 的区块统计）在未定相时是不准确的。
 
 
-## 不依赖相位的输出：未定相基本不影响
+## 不依赖 phased 的输出: 是否 phased 都不影响结果
 
-`ref_ac/ref_an/ref_af`、`nipt_ac/nipt_an/nipt_af`、`af_EAS…af_AFR` 以及 Hudson `F_ST` 都是逐等位/逐群体计数，不经过 `haplotype_row`, 相位改变(等位与缺失状态不变)不改变这些数值。
+`ref_ac/ref_an/ref_af`、`nipt_ac/nipt_an/nipt_af`、`af_EAS…af_AFR` 以及 `F_ST` 都是按allele和群体计数，不用 `haplotype_row`, phased 不改变这些数值。
 NIPT 不参与参考 LD 构建，所以 NIPT 未定相不影响 LD 和 F_ST。
 
 ## “phased”也不等于“正确”
 
-即使带 `|`，程序也：
-
-- 不校验 `PS`/phase set, 混用不同 phase set 或区间内 switch 都不会被识别；
-- 缺失补 0、0.80/0.20 阈值仍是实现假设
-
-**参考面板需要“真实且跨位点一致的相位”才能得到正确的 LD/区块/携带者结论；仅仅格式上带 `|` 只是必要条件。**
+**ref-panel 需要真实且跨位点一致的相位才能得到正确的 LD/hapl区块/携带者结论。**
 
 ## 所以
 
-- 参考面板（`--ref-vcf`）必须是可靠定相的 VCF, 最好同一 phase set、同一染色体; 否则只应参考 AC/AN/AF/F_ST, 不要用 tag 集与区块表。
-- NIPT 若未定相: LD/tag 选点不受影响，但应只看 `nipt_ac/an/af`，把 `nipt_carriers`/`nipt_hap_freq` 视为无效，直至重新定相。
-- stderr 出现 `are unphased; their allele order is taken as stored in the VCF` 就说明上述风险已经生效。
-
+- ref-panle 必须是可靠 phasing 的 VCF。
+- NIPT 若未 phased: LD/tag 选点不受影响，但只能看 `nipt_ac/an/af`，而 `nipt_carriers`/`nipt_hap_freq` 是无效的, 直至重新phase。
 
 
 -------
@@ -91,6 +83,7 @@ python analyze_haplotype_region.py \
     --kgp-panel kgp_panel.tsv \
     --region chr10:87863625-87971930 \
     -o haplotype_region
+    
 
 Outputs (all prefixed by -o/--out-prefix):
   .haplotype_tag_variants.tsv tag-variant coordinates, reference/NIPT/1KGP AF and mean r2;
@@ -137,8 +130,7 @@ SUPER_POP_ORDER = ("EAS", "SAS", "EUR", "AMR", "AFR")
 ALL_BLOCK_ID = "All"
 # VEP CSQ fields copied into the tag tables when --vep-vcf is given, in the order the
 # columns appear (after the per-population AF columns, before mean_r2_to_other_tags).
-VEP_FIELDS = ("SYMBOL", "MANE", "MANE_SELECT", "Feature", "Consequence",
-              "IMPACT", "HGVSc", "HGVSp", "CLIN_SIG")
+VEP_FIELDS = ("SYMBOL", "MANE", "MANE_SELECT", "Feature", "Consequence", "IMPACT", "HGVSc", "HGVSp", "CLIN_SIG")
 CORE_DOSAGE = 0.80
 PARTIAL_DOSAGE = 0.20
 # Per-queue sample x block matrices written under --all-blocks. The suffix chain
@@ -151,6 +143,7 @@ MATRIX_DOSAGE_SUFFIX = ".dosage.tsv"
 MATRIX_GT_SUFFIX = ".gt.tsv"
 MATRIX_DOSAGE_DIGITS = 6
 MATRIX_CHUNK_ROWS = 4096
+
 # Indexed by call + 1 so that the -1 sentinel (unscorable block or ambiguous
 # haplotype under the default policy) maps to NA instead of 0.
 GT_TEXT = np.array(["NA", "0", "1", "2"], dtype="U2")
@@ -1662,8 +1655,7 @@ def main() -> None:
                    "frequencies are conservative (NA when no tag is found).")
 
     write_tag_table(tag_table, tag_infos, tag_r2, nipt_cohort.variants, 
-                    kgp_counts, pop_columns,
-                    vep_annotations)
+                    kgp_counts, pop_columns, vep_annotations)
     write_fst_table(fst_table, fst_rows, include_block_id=args.all_blocks)
 
     if args.all_blocks:
