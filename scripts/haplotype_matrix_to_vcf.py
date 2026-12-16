@@ -9,7 +9,10 @@ Inputs
     row 1 is ``sample_id`` followed by bare ``block_id`` column names, and
     every later row is one sample. Values are dosage sums in [0.0, 2.0] for
     --dosage-tsv and copy counts in {0, 1, 2} for --gt-tsv; NA, NaN and empty
-    cells mean missing and never become zero.
+    cells mean missing and never become zero. Sample ids are kept verbatim and
+    in file order (no trimming, numeric coercion or row reordering); duplicate,
+    empty or whitespace-containing sample ids are rejected. Block columns are
+    matched to --blocks-tsv by exact block_id, never by column position.
 
 --blocks-tsv
     The ``*.all_haplotype_blocks.tsv`` table of analyze_haplotype_region.py.
@@ -62,6 +65,7 @@ Logs go to stderr and stdout stays free for piping.
 """
 
 import argparse
+import csv
 import re
 import sys
 from collections import defaultdict
@@ -187,7 +191,8 @@ def read_blocks(path: Path) -> Dict[str, BlockInfo]:
                     fail(f"{path} line {line_number} has {count} field(s); "
                          f"the header has {expected_fields}.")
         frame = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False,
-                            index_col=False, encoding="utf-8-sig")
+                            index_col=False, encoding="utf-8-sig",
+                            quoting=csv.QUOTE_NONE)
     except (OSError, UnicodeDecodeError, pd.errors.ParserError,
             pd.errors.EmptyDataError) as error:
         fail(f"{path} could not be read as a TSV ({error}).")
@@ -245,7 +250,7 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
             if not block_ids:
                 fail(f"{path} has no block columns after sample_id.")
 
-            seen = set()
+            seen = {"sample_id"}
             duplicates = []
             for block_id in block_ids:
                 if block_id in seen and block_id not in duplicates:
@@ -280,7 +285,7 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
     try:
         frame = pd.read_csv(path, sep="\t", dtype=dtype, na_values=na_values,
                             keep_default_na=False, index_col=False,
-                            encoding="utf-8-sig")
+                            encoding="utf-8-sig", quoting=csv.QUOTE_NONE)
     except (OSError, ValueError, pd.errors.ParserError,
             pd.errors.EmptyDataError) as error:
         fail(f"{path} could not be read as a {kind} matrix ({error}).")
@@ -519,6 +524,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     base, mode = split_out_prefix(args.out_prefix)
     if not base.strip():
         fail(f"--out-prefix {args.out_prefix!r} leaves an empty base name.")
+
     Path(base).parent.mkdir(parents=True, exist_ok=True)
 
     for kind, raw_path in (("dosage", args.dosage_tsv),
