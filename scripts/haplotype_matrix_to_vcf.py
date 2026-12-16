@@ -39,9 +39,12 @@ the dosage VCF and ``--vcfField=GT`` for the gt VCF.
 --out-prefix names the outputs. Its trailing .vcf, .vcf.gz or .bcf (if any) is
 taken as the requested format and stripped before ``.{dosage,gt}`` is appended:
 
-    plain prefix or .vcf     <base>.{kind}.vcf + <base>.{kind}.vcf.gz + .tbi
-    .vcf.gz                  <base>.{kind}.vcf.gz + <base>.{kind}.vcf.gz.tbi
-    .bcf                     <base>.{kind}.bcf + <base>.{kind}.bcf.csi
+    plain prefix or .vcf     <base>.{kind}.vcf.gz + .tbi
+    .vcf.gz                  <base>.{kind}.vcf.gz + .tbi
+    .bcf                     <base>.{kind}.bcf + .csi
+
+The plain text VCF is only an intermediate and is always removed after
+compression.
 
 The bgzip compression, tabix index, BCF conversion and BCF index are done with
 pysam. --cohort is recorded in the VCF header (##cohort=...) and in the logs.
@@ -477,10 +480,8 @@ def compress_and_index(vcf_path: Path, core: Path, mode: str) -> List[Path]:
              f"plain VCF is kept at {vcf_path}.")
     if not gz_path.is_file() or not index_path.is_file():
         fail(f"bgzip/tabix did not produce {gz_path} and {index_path}.")
-    if mode == "vcf.gz":
-        vcf_path.unlink(missing_ok=True)
-        return [gz_path, index_path]
-    return [vcf_path, gz_path, index_path]
+    vcf_path.unlink(missing_ok=True)
+    return [gz_path, index_path]
 
 
 def convert_matrix(kind: str, matrix_path: Path, blocks: Dict[str, BlockInfo],
