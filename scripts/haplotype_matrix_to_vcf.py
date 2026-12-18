@@ -24,11 +24,13 @@ What is written
 ---------------
 
 For each input matrix one record per block is written, with the virtual alleles
-REF=A, ALT=T, QUAL='.', FILTER=PASS, ID=block_id and INFO carrying
-BLOCK_ID/SPAN_BP/N_TAGS. POS is the block's start (--pos-mode start) or
-(start + end) // 2 (--pos-mode mid); when two blocks share a chrom:pos, later
-blocks are moved by +1 until the position is free. Records are written in
-chromosome order (natural order, so chr2 precedes chr10) and ascending POS,
+REF=N, ALT=<HAPBLOCK>, QUAL='.', FILTER=PASS, ID=block_id and INFO carrying
+BLOCK_ID/END/SPAN_BP/N_TAGS. The symbolic ALT allele marks every record as a
+non-SNP pseudo-variant, so it can never be mistaken for a real SNP even when
+the block coordinate overlaps one. POS is the block's start (--pos-mode start)
+or (start + end) // 2 (--pos-mode mid); when two blocks share a chrom:pos,
+later blocks are moved by +1 until the position is free. Records are written
+in chromosome order (natural order, so chr2 precedes chr10) and ascending POS,
 so the file is sorted for tabix/SAIGE.
 
 --gt-tsv emits FORMAT=GT with 0 -> 0/0, 1 -> 0/1, 2 -> 1/1 and missing -> ./.
@@ -87,8 +89,13 @@ REQUIRED_BLOCK_COLUMNS = ("block_id", "chrom", "start", "end", "span_bp",
 DOSAGE_DECIMALS = 6
 SAMPLE_CHUNK_ROWS = 4096
 GT_TEXT = np.array(["0/0", "0/1", "1/1", "./."], dtype="U3")
+PSEUDO_REF = "N"
+PSEUDO_ALT = "<HAPBLOCK>"
+ALT_HEADER = ('##ALT=<ID=HAPBLOCK,Description="Haplotype-block pseudo-variant '
+              'allele">')
 INFO_HEADER = (
     '##INFO=<ID=BLOCK_ID,Number=1,Type=String,Description="Haplotype block identifier">',
+    '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the haplotype block">',
     '##INFO=<ID=SPAN_BP,Number=1,Type=Integer,Description="Haplotype block span in bp">',
     '##INFO=<ID=N_TAGS,Number=1,Type=Integer,Description="Number of tag variants in block">',
 )
@@ -417,6 +424,7 @@ def write_vcf(path: Path, kind: str, samples: np.ndarray,
               "##source=haplotype_matrix_to_vcf.py",
               f"##cohort={cohort}"]
     header.extend(f"##contig=<ID={chrom}>" for chrom in chrom_order)
+    header.append(ALT_HEADER)
     header.extend(INFO_HEADER)
     header.append(FORMAT_HEADER[kind])
 
@@ -427,10 +435,12 @@ def write_vcf(path: Path, kind: str, samples: np.ndarray,
         handle.write("\t" + "\t".join(samples.tolist()) + "\n")
 
         for info, pos in records:
+            end = max(info.end, pos)
             fixed = "\t".join([
-                info.chrom, str(pos), info.block_id, "A", "T", ".", "PASS",
-                f"BLOCK_ID={info.block_id};SPAN_BP={info.span_bp};"
-                f"N_TAGS={info.n_tags}",
+                info.chrom, str(pos), info.block_id, PSEUDO_REF, PSEUDO_ALT,
+                ".", "PASS",
+                f"BLOCK_ID={info.block_id};END={end};"
+                f"SPAN_BP={info.span_bp};N_TAGS={info.n_tags}",
                 "GT" if kind == "gt" else "DS",
             ])
             handle.write(fixed)
