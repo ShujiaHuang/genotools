@@ -89,10 +89,10 @@ REQUIRED_BLOCK_COLUMNS = ("block_id", "chrom", "start", "end", "span_bp",
 DOSAGE_DECIMALS = 6
 SAMPLE_CHUNK_ROWS = 4096
 GT_TEXT = np.array(["0/0", "0/1", "1/1", "./."], dtype="U3")
+
 PSEUDO_REF = "N"
 PSEUDO_ALT = "<HAPBLOCK>"
-ALT_HEADER = ('##ALT=<ID=HAPBLOCK,Description="Haplotype-block pseudo-variant '
-              'allele">')
+ALT_HEADER = ('##ALT=<ID=HAPBLOCK,Description="Haplotype-block pseudo-variant allele">')
 INFO_HEADER = (
     '##INFO=<ID=BLOCK_ID,Number=1,Type=String,Description="Haplotype block identifier">',
     '##INFO=<ID=END,Number=1,Type=Integer,Description="End position of the haplotype block">',
@@ -196,19 +196,19 @@ def read_blocks(path: Path) -> Dict[str, BlockInfo]:
             for line_number, line in enumerate(handle, start=2):
                 if line.isspace():
                     continue
+                
                 count = line.count("\t") + 1
                 if count != expected_fields:
                     fail(f"{path} line {line_number} has {count} field(s); "
                          f"the header has {expected_fields}.")
-        frame = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False,
-                            index_col=False, encoding="utf-8-sig",
-                            quoting=csv.QUOTE_NONE)
-    except (OSError, UnicodeDecodeError, pd.errors.ParserError,
-            pd.errors.EmptyDataError) as error:
+                    
+        frame = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False, index_col=False,
+                            encoding="utf-8-sig", quoting=csv.QUOTE_NONE)
+        
+    except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
         fail(f"{path} could not be read as a TSV ({error}).")
 
-    missing = [name for name in REQUIRED_BLOCK_COLUMNS
-               if name not in frame.columns]
+    missing = [name for name in REQUIRED_BLOCK_COLUMNS if name not in frame.columns]
     if missing:
         fail(f"{path} has no column(s) {', '.join(missing)}.")
 
@@ -217,25 +217,28 @@ def read_blocks(path: Path) -> Dict[str, BlockInfo]:
         block_id = _clean(row.get("block_id"))
         if not block_id:
             fail(f"{path} has a row without a block_id.")
+            
         if any(char.isspace() or char in ";=," for char in block_id):
-            fail(f"{path} block_id {block_id!r} contains whitespace or a VCF "
-                 f"delimiter (';', '=' or ',').")
+            fail(f"{path} block_id {block_id!r} contains whitespace or a VCF delimiter (';', '=' or ',').")
+        
         if block_id in blocks:
             fail(f"{path} lists block_id {block_id} more than once.")
 
         chrom = _clean(row.get("chrom"))
         if not chrom:
             fail(f"{path} block {block_id} has no chrom.")
+            
         if any(char.isspace() or char in ',<>=";' for char in chrom):
             fail(f"{path} block {block_id} chrom {chrom!r} contains "
                  f"whitespace or a VCF delimiter.")
+            
         start = _parse_int(row.get("start"), "start", block_id)
         end = _parse_int(row.get("end"), "end", block_id)
         span_bp = _parse_int(row.get("span_bp"), "span_bp", block_id)
         n_tags = _parse_int(row.get("n_tags"), "n_tags", block_id)
+        
         if start < 1 or end < start:
-            fail(f"{path} block {block_id} has an invalid interval "
-                 f"{chrom}:{start}-{end}.")
+            fail(f"{path} block {block_id} has an invalid interval {chrom}:{start}-{end}.")
         if span_bp < 0 or n_tags < 0:
             fail(f"{path} block {block_id} has a negative span_bp or n_tags.")
 
@@ -243,11 +246,15 @@ def read_blocks(path: Path) -> Dict[str, BlockInfo]:
 
     if not blocks:
         fail(f"{path} lists no blocks.")
+        
     return blocks
 
 
-def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
-                ) -> Tuple[pd.DataFrame, np.ndarray, List[str]]:
+def read_matrix(
+    path: Path, 
+    kind: str, 
+    blocks: Dict[str, BlockInfo]
+) -> Tuple[pd.DataFrame, np.ndarray, List[str]]:
     """Read and validate one sample x block matrix."""
     try:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -256,6 +263,7 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
             if not fields or fields[0] != "sample_id":
                 fail(f"{path} must start with a sample_id column; its header "
                      f"starts with {fields[0] if fields else ''!r}.")
+                
             block_ids = fields[1:]
             if not block_ids:
                 fail(f"{path} has no block columns after sample_id.")
@@ -264,14 +272,13 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
             duplicates = []
             for block_id in block_ids:
                 if block_id in seen and block_id not in duplicates:
-                    duplicates.append(block_id)
+                    duplicates.append(block_id)    
                 seen.add(block_id)
+                
             if duplicates:
-                fail(f"{path} names block column(s) more than once: "
-                     f"{', '.join(duplicates)}.")
+                fail(f"{path} names block column(s) more than once: {', '.join(duplicates)}.")
 
-            missing_blocks = [block_id for block_id in block_ids
-                              if block_id not in blocks]
+            missing_blocks = [block_id for block_id in block_ids if block_id not in blocks]
             if missing_blocks:
                 fail(f"{path} has block_id(s) absent from --blocks-tsv: "
                      f"{', '.join(missing_blocks)}.")
@@ -282,10 +289,12 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
             for line_number, line in enumerate(handle, start=2):
                 if line.isspace():
                     continue
+                
                 count = line.count("\t") + 1
                 if count != expected_fields:
                     fail(f"{path} line {line_number} has {count} field(s); "
                          f"the header has {expected_fields}.")
+                    
     except (OSError, UnicodeDecodeError) as error:
         fail(f"{path} could not be read ({error}).")
 
@@ -296,8 +305,7 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
         frame = pd.read_csv(path, sep="\t", dtype=dtype, na_values=na_values,
                             keep_default_na=False, index_col=False,
                             encoding="utf-8-sig", quoting=csv.QUOTE_NONE)
-    except (OSError, ValueError, pd.errors.ParserError,
-            pd.errors.EmptyDataError) as error:
+    except (OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError) as error:
         fail(f"{path} could not be read as a {kind} matrix ({error}).")
 
     if len(frame) == 0:
@@ -310,11 +318,12 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
     if blank:
         fail(f"{path} has an empty sample_id at data row(s) "
              f"{', '.join(str(index + 2) for index in blank[:5])}.")
-    whitespace_samples = [value for value in samples if any(
-        char.isspace() for char in value)]
+        
+    whitespace_samples = [value for value in samples if any(char.isspace() for char in value)]
     if whitespace_samples:
         fail(f"{path} has sample_id(s) containing whitespace: "
              f"{', '.join(repr(value) for value in whitespace_samples[:5])}.")
+        
     sample_series = pd.Series(samples)
     duplicated = sample_series[sample_series.duplicated(keep=False)]
     if len(duplicated):
@@ -326,9 +335,11 @@ def read_matrix(path: Path, kind: str, blocks: Dict[str, BlockInfo]
         values = frame[block_id].to_numpy(dtype=np.float64, copy=False)
         if np.isinf(values).any():
             fail(f"{path} block {block_id} has infinite value(s).")
+            
         valid = ~np.isnan(values)
         if not valid.any():
             continue
+        
         finite = values[valid]
         if kind == "dosage":
             bad = (finite < 0.0) | (finite > 2.0)
@@ -362,13 +373,13 @@ def select_blocks(frame: pd.DataFrame, block_ids: Sequence[str],
             dropped.append(block_id)
         else:
             kept.append(block_id)
+            
     return kept, dropped
 
 
 def _natural_key(text: str) -> Tuple[Tuple[int, object], ...]:
     parts = re.split(r"(\d+)", text.lower())
-    return tuple((0, int(part)) if part.isdigit() else (1, part)
-                 for part in parts if part)
+    return tuple((0, int(part)) if part.isdigit() else (1, part) for part in parts if part)
 
 
 def build_records(block_ids: Sequence[str], blocks: Dict[str, BlockInfo],
@@ -383,13 +394,14 @@ def build_records(block_ids: Sequence[str], blocks: Dict[str, BlockInfo],
             pos = (info.start + info.end) // 2
         else:
             pos = info.start
+            
         while pos in used[info.chrom]:
             pos += 1
+            
         used[info.chrom].add(pos)
         placed.append((info, pos))
 
-    chrom_order = sorted({info.chrom for info, _ in placed},
-                         key=_natural_key)
+    chrom_order = sorted({info.chrom for info, _ in placed}, key=_natural_key)
     rank = {chrom: index for index, chrom in enumerate(chrom_order)}
     records = sorted(placed, key=lambda item: (rank[item[0].chrom], item[1]))
     return records, chrom_order
@@ -411,15 +423,23 @@ def _write_sample_fields(handle, values: np.ndarray, kind: str) -> None:
             missing = np.isnan(chunk)
             if not missing.all():
                 chunk = np.where(chunk == 0.0, 0.0, chunk)
+                
             text = np.char.mod(f"%.{DOSAGE_DECIMALS}f", chunk)
             if missing.any():
                 text[missing] = "."
+                
             handle.write("\t" + "\t".join(text.tolist()))
 
 
-def write_vcf(path: Path, kind: str, samples: np.ndarray,
-              records: Sequence[Tuple[BlockInfo, int]], frame: pd.DataFrame,
-              chrom_order: Sequence[str], cohort: str) -> None:
+def write_vcf(
+    path: Path, 
+    kind: str, 
+    samples: np.ndarray,
+    records: Sequence[Tuple[BlockInfo, int]], 
+    frame: pd.DataFrame,
+    chrom_order: Sequence[str], 
+    cohort: str
+) -> None:
     header = ["##fileformat=VCFv4.2",
               "##source=haplotype_matrix_to_vcf.py",
               f"##cohort={cohort}"]
@@ -437,8 +457,7 @@ def write_vcf(path: Path, kind: str, samples: np.ndarray,
         for info, pos in records:
             end = max(info.end, pos)
             fixed = "\t".join([
-                info.chrom, str(pos), info.block_id, PSEUDO_REF, PSEUDO_ALT,
-                ".", "PASS",
+                info.chrom, str(pos), info.block_id, PSEUDO_REF, PSEUDO_ALT, ".", "PASS",
                 f"BLOCK_ID={info.block_id};END={end};"
                 f"SPAN_BP={info.span_bp};N_TAGS={info.n_tags}",
                 "GT" if kind == "gt" else "DS",
@@ -473,10 +492,11 @@ def compress_and_index(vcf_path: Path, core: Path, mode: str) -> List[Path]:
         except Exception as error:
             fail(f"could not convert/index {bcf_path} with pysam bcftools "
                  f"({error}); the plain VCF is kept at {vcf_path}.")
+            
         index_path = Path(f"{bcf_path}.csi")
         if not bcf_path.is_file() or not index_path.is_file():
-            fail(f"BCF conversion did not produce {bcf_path} and "
-                 f"{index_path}.")
+            fail(f"BCF conversion did not produce {bcf_path} and {index_path}.")
+            
         vcf_path.unlink(missing_ok=True)
         return [bcf_path, index_path]
 
@@ -488,8 +508,10 @@ def compress_and_index(vcf_path: Path, core: Path, mode: str) -> List[Path]:
     except Exception as error:
         fail(f"could not bgzip/index {gz_path} with pysam ({error}); the "
              f"plain VCF is kept at {vcf_path}.")
+        
     if not gz_path.is_file() or not index_path.is_file():
         fail(f"bgzip/tabix did not produce {gz_path} and {index_path}.")
+        
     vcf_path.unlink(missing_ok=True)
     return [gz_path, index_path]
 
@@ -498,9 +520,8 @@ def convert_matrix(kind: str, matrix_path: Path, blocks: Dict[str, BlockInfo],
                    args: argparse.Namespace, base: str, mode: str,
                    cohort: str) -> None:
     frame, samples, block_ids = read_matrix(matrix_path, kind, blocks)
-    kept, dropped = select_blocks(
-        frame, block_ids, args.drop_zero_or_na_blocks, args.min_non_na,
-        args.min_carrier_sum)
+    kept, dropped = select_blocks(frame, block_ids, args.drop_zero_or_na_blocks, 
+                                  args.min_non_na, args.min_carrier_sum)
     records, chrom_order = build_records(kept, blocks, args.pos_mode)
 
     core = Path(f"{base}.{kind}")
@@ -510,9 +531,10 @@ def convert_matrix(kind: str, matrix_path: Path, blocks: Dict[str, BlockInfo],
 
     log(f"{kind}: converted {len(records)} block(s) x {len(samples)} "
         f"sample(s) (cohort {cohort}).")
+    
     if dropped:
-        log(f"{kind}: dropped {len(dropped)} block(s): "
-            f"{', '.join(dropped)}")
+        log(f"{kind}: dropped {len(dropped)} block(s): {', '.join(dropped)}")
+        
     log(f"{kind}: wrote " + ", ".join(str(path) for path in outputs))
 
 
