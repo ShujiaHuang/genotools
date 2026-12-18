@@ -25,13 +25,15 @@ What is written
 
 For each input matrix one record per block is written, with the virtual alleles
 REF=N, ALT=<HAPBLOCK>, QUAL='.', FILTER=PASS, ID=block_id and INFO carrying
-BLOCK_ID/END/SPAN_BP/N_TAGS. The symbolic ALT allele marks every record as a
-non-SNP pseudo-variant, so it can never be mistaken for a real SNP even when
-the block coordinate overlaps one. POS is the block's start (--pos-mode start)
-or (start + end) // 2 (--pos-mode mid); when two blocks share a chrom:pos,
-later blocks are moved by +1 until the position is free. Records are written
-in chromosome order (natural order, so chr2 precedes chr10) and ascending POS,
-so the file is sorted for tabix/SAIGE.
+BLOCK_ID/END/SPAN_BP/N_TAGS/AC/AN/AF. AC is the sum of the non-missing values
+(integer ALT copies for gt, summed dosage for dosage), AN is twice the number
+of non-missing samples and AF is AC/AN ('.' when AN is 0). The symbolic ALT
+allele marks every record as a non-SNP pseudo-variant, so it can never be
+mistaken for a real SNP even when the block coordinate overlaps one. POS is
+the block's start (--pos-mode start) or (start + end) // 2 (--pos-mode mid);
+when two blocks share a chrom:pos, later blocks are moved by +1 until the
+position is free. Records are written in chromosome order (natural order, so
+chr2 precedes chr10) and ascending POS, so the file is sorted for tabix/SAIGE.
 
 --gt-tsv emits FORMAT=GT with 0 -> 0/0, 1 -> 0/1, 2 -> 1/1 and missing -> ./.
 --dosage-tsv emits FORMAT=DS only, six decimals with missing -> '.', so no
@@ -99,6 +101,18 @@ INFO_HEADER = (
     '##INFO=<ID=SPAN_BP,Number=1,Type=Integer,Description="Haplotype block span in bp">',
     '##INFO=<ID=N_TAGS,Number=1,Type=Integer,Description="Number of tag variants in block">',
 )
+ALLELE_INFO_HEADER = {
+    "gt": (
+        '##INFO=<ID=AC,Number=A,Type=Integer,Description="Alternate allele count in called genotypes">',
+        '##INFO=<ID=AN,Number=1,Type=Integer,Description="Total number of alleles in called genotypes">',
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Alternate allele frequency = AC/AN">',
+    ),
+    "dosage": (
+        '##INFO=<ID=AC,Number=A,Type=Float,Description="Summed alternate allele dosage in called genotypes">',
+        '##INFO=<ID=AN,Number=1,Type=Integer,Description="Total number of alleles in called genotypes">',
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Alternate allele frequency = AC/AN">',
+    ),
+}
 FORMAT_HEADER = {
     "gt": ('##FORMAT=<ID=GT,Number=1,Type=String,Description="Diploid '
            'pseudo-genotype representing 0/1/2 haplotype copies">'),
@@ -431,6 +445,25 @@ def _write_sample_fields(handle, values: np.ndarray, kind: str) -> None:
             handle.write("\t" + "\t".join(text.tolist()))
 
 
+def _format_info_float(value: float) -> str:
+    text = f"{value:.10g}"
+    return "0" if text == "-0" else text
+
+
+def summarize_alleles(values: np.ndarray, kind: str) -> Tuple[str, int, str]:
+    """Return formatted (AC, AN, AF) for one block's non-missing values."""
+    valid = ~np.isnan(values)
+    n_called = int(valid.sum())
+    an = 2 * n_called
+    ac = float(values[valid].sum()) if n_called else 0.0
+    if kind == "gt":
+        ac_text = str(int(round(ac)))
+    else:
+        ac_text = _format_info_float(ac)
+    af_text = "." if an == 0 else _format_info_float(ac / an)
+    return ac_text, an, af_text
+
+
 def write_vcf(
     path: Path, 
     kind: str, 
@@ -446,6 +479,7 @@ def write_vcf(
     header.extend(f"##contig=<ID={chrom}>" for chrom in chrom_order)
     header.append(ALT_HEADER)
     header.extend(INFO_HEADER)
+    header.extend(ALLELE_INFO_HEADER[kind])
     header.append(FORMAT_HEADER[kind])
 
     with path.open("w", encoding="utf-8", newline="") as handle:
@@ -456,14 +490,16 @@ def write_vcf(
 
         for info, pos in records:
             end = max(info.end, pos)
+            values = frame[info.block_id].to_numpy(dtype=np.float64, copy=False)
+            ac_text, an, af_text = summarize_alleles(values, kind)
             fixed = "\t".join([
                 info.chrom, str(pos), info.block_id, PSEUDO_REF, PSEUDO_ALT, ".", "PASS",
                 f"BLOCK_ID={info.block_id};END={end};"
-                f"SPAN_BP={info.span_bp};N_TAGS={info.n_tags}",
+                f"SPAN_BP={info.span_bp};N_TAGS={info.n_tags};"
+                f"AC={ac_text};AN={an};AF={af_text}",
                 "GT" if kind == "gt" else "DS",
             ])
             handle.write(fixed)
-            values = frame[info.block_id].to_numpy(dtype=np.float64, copy=False)
             _write_sample_fields(handle, values, kind)
             handle.write("\n")
 
