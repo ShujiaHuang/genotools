@@ -23,11 +23,26 @@ Inputs
 What is written
 ---------------
 
-For each input matrix one record per block is written, with the virtual alleles
-REF=N, ALT=<HAPBLOCK>, QUAL='.', FILTER=PASS, ID=block_id and INFO carrying
-BLOCK_ID/END/SPAN_BP/N_TAGS/AC/AN/AF. AC is the sum of the non-missing values
-(integer ALT copies for gt, summed dosage for dosage), AN is twice the number
-of non-missing samples and AF is AC/AN ('.' when AN is 0). The symbolic ALT
+When both --gt-tsv and --dosage-tsv are given, the two matrices are merged
+into ONE VCF with FORMAT=GT:DS (the imputation-VCF convention): GT carries
+the hard-called copy count and DS the dosage, and each field keeps its own
+missing values (./. or .). The merged file works with either --vcfField=GT
+or --vcfField=DS in SAIGE. Merging requires the two matrices to list exactly
+the same sample ids in the same order (otherwise the run fails); the record
+set is the union of the two block sets, and a block absent from one matrix
+(or dropped there by --drop-zero-or-na-blocks) gets that field written as
+missing for every sample. INFO AC/AN/AF in the merged file are computed
+from GT only (AC is an Integer).
+
+With a single matrix the output keeps FORMAT=GT (--gt-tsv: 0 -> 0/0,
+1 -> 0/1, 2 -> 1/1, missing -> ./.) or FORMAT=DS only (--dosage-tsv: six
+decimals, missing -> '.'), so no pseudo-genotype is invented from a dosage.
+
+Every record uses the virtual alleles REF=N, ALT=<HAPBLOCK>, QUAL='.',
+FILTER=PASS, ID=block_id and INFO carrying BLOCK_ID/END/SPAN_BP/N_TAGS/
+AC/AN/AF. AC is the sum of the non-missing values (integer ALT copies for
+gt, summed dosage for a dosage-only VCF), AN is twice the number of
+non-missing samples and AF is AC/AN ('.' when AN is 0). The symbolic ALT
 allele marks every record as a non-SNP pseudo-variant, so it can never be
 mistaken for a real SNP even when the block coordinate overlaps one. POS is
 the block's start (--pos-mode start) or (start + end) // 2 (--pos-mode mid);
@@ -35,17 +50,13 @@ when two blocks share a chrom:pos, later blocks are moved by +1 until the
 position is free. Records are written in chromosome order (natural order, so
 chr2 precedes chr10) and ascending POS, so the file is sorted for tabix/SAIGE.
 
---gt-tsv emits FORMAT=GT with 0 -> 0/0, 1 -> 0/1, 2 -> 1/1 and missing -> ./.
---dosage-tsv emits FORMAT=DS only, six decimals with missing -> '.', so no
-pseudo-genotype is invented from a dosage; pass ``--vcfField=DS`` to SAIGE for
-the dosage VCF and ``--vcfField=GT`` for the gt VCF.
+--out-prefix names the outputs. Its trailing .vcf, .vcf.gz or .bcf (if any)
+is taken as the requested format and stripped before the kind tag (.gt_ds
+for the merged VCF, otherwise .dosage or .gt) is appended:
 
---out-prefix names the outputs. Its trailing .vcf, .vcf.gz or .bcf (if any) is
-taken as the requested format and stripped before ``.{dosage,gt}`` is appended:
-
-    plain prefix or .vcf     <base>.{kind}.vcf.gz + .tbi
-    .vcf.gz                  <base>.{kind}.vcf.gz + .tbi
-    .bcf                     <base>.{kind}.bcf + .csi
+    plain prefix or .vcf     <base>.<kind>.vcf.gz + .tbi
+    .vcf.gz                  <base>.<kind>.vcf.gz + .tbi
+    .bcf                     <base>.<kind>.bcf + .csi
 
 The plain text VCF is only an intermediate and is always removed after
 compression.
@@ -144,8 +155,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Convert sample x haplotype-block dosage/gt matrices into "
                     "sorted, indexed pseudo-variant VCF/BCF files for SAIGE.",
-        epilog="Use --vcfField=DS with the dosage VCF and --vcfField=GT with "
-               "the gt VCF. Missing values stay missing (./. or .), never 0.",
+        epilog="With both matrices the merged GT:DS VCF works with either "
+               "--vcfField=GT or --vcfField=DS; a single-matrix VCF uses its "
+               "own field. Missing values stay missing (./. or .), never 0.",
     )
     parser.add_argument(
         "--dosage-tsv", default=None,
@@ -421,28 +433,30 @@ def build_records(block_ids: Sequence[str], blocks: Dict[str, BlockInfo],
     return records, chrom_order
 
 
+def _gt_text(values: np.ndarray) -> np.ndarray:
+    """Map copy counts to GT strings; missing stays ./. (never 0/0)."""
+    codes = np.full(values.shape[0], 3, dtype=np.int8)
+    valid = ~np.isnan(values)
+    codes[valid] = values[valid].astype(np.int8)
+    return GT_TEXT[codes]
+
+
+def _ds_text(values: np.ndarray) -> np.ndarray:
+    """Format dosages with six decimals; missing stays '.' (never 0)."""
+    missing = np.isnan(values)
+    values = np.where(values == 0.0, 0.0, values)
+    text = np.char.mod(f"%.{DOSAGE_DECIMALS}f", values)
+    if missing.any():
+        text[missing] = "."
+    return text
+
+
 def _write_sample_fields(handle, values: np.ndarray, kind: str) -> None:
     """Append the tab-prefixed sample columns of one record in chunks."""
-    total = values.shape[0]
-    if kind == "gt":
-        codes = np.full(total, 3, dtype=np.int8)
-        valid = ~np.isnan(values)
-        codes[valid] = values[valid].astype(np.int8)
-        for start in range(0, total, SAMPLE_CHUNK_ROWS):
-            chunk = GT_TEXT[codes[start:start + SAMPLE_CHUNK_ROWS]]
-            handle.write("\t" + "\t".join(chunk.tolist()))
-    else:
-        for start in range(0, total, SAMPLE_CHUNK_ROWS):
-            chunk = values[start:start + SAMPLE_CHUNK_ROWS]
-            missing = np.isnan(chunk)
-            if not missing.all():
-                chunk = np.where(chunk == 0.0, 0.0, chunk)
-                
-            text = np.char.mod(f"%.{DOSAGE_DECIMALS}f", chunk)
-            if missing.any():
-                text[missing] = "."
-                
-            handle.write("\t" + "\t".join(text.tolist()))
+    text = _gt_text(values) if kind == "gt" else _ds_text(values)
+    for start in range(0, text.shape[0], SAMPLE_CHUNK_ROWS):
+        chunk = text[start:start + SAMPLE_CHUNK_ROWS]
+        handle.write("\t" + "\t".join(chunk.tolist()))
 
 
 def _format_info_float(value: float) -> str:
@@ -501,6 +515,63 @@ def write_vcf(
             ])
             handle.write(fixed)
             _write_sample_fields(handle, values, kind)
+            handle.write("\n")
+
+
+def _block_values(frame: pd.DataFrame, block_id: str, n_samples: int,
+                  kept: Optional[set] = None) -> np.ndarray:
+    """Return a kept block column, or all-missing when absent or dropped."""
+    if block_id in frame.columns and (kept is None or block_id in kept):
+        return frame[block_id].to_numpy(dtype=np.float64, copy=False)
+    return np.full(n_samples, np.nan)
+
+
+def write_merged_vcf(
+    path: Path,
+    samples: np.ndarray,
+    records: Sequence[Tuple[BlockInfo, int]],
+    gt_frame: pd.DataFrame,
+    ds_frame: pd.DataFrame,
+    chrom_order: Sequence[str],
+    cohort: str,
+    gt_kept: Optional[set] = None,
+    ds_kept: Optional[set] = None
+) -> None:
+    """Write one GT:DS VCF covering the union of both matrices' blocks."""
+    header = ["##fileformat=VCFv4.2",
+              "##source=haplotype_matrix_to_vcf.py",
+              f"##cohort={cohort}"]
+    header.extend(f"##contig=<ID={chrom}>" for chrom in chrom_order)
+    header.append(ALT_HEADER)
+    header.extend(INFO_HEADER)
+    header.extend(ALLELE_INFO_HEADER["gt"])
+    header.append(FORMAT_HEADER["gt"])
+    header.append(FORMAT_HEADER["dosage"])
+
+    n_samples = len(samples)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        for line in header:
+            handle.write(line + "\n")
+        handle.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT")
+        handle.write("\t" + "\t".join(samples.tolist()) + "\n")
+
+        for info, pos in records:
+            end = max(info.end, pos)
+            gt_values = _block_values(gt_frame, info.block_id, n_samples, gt_kept)
+            ds_values = _block_values(ds_frame, info.block_id, n_samples, ds_kept)
+            ac_text, an, af_text = summarize_alleles(gt_values, "gt")
+            fixed = "\t".join([
+                info.chrom, str(pos), info.block_id, PSEUDO_REF, PSEUDO_ALT, ".", "PASS",
+                f"BLOCK_ID={info.block_id};END={end};"
+                f"SPAN_BP={info.span_bp};N_TAGS={info.n_tags};"
+                f"AC={ac_text};AN={an};AF={af_text}",
+                "GT:DS",
+            ])
+            handle.write(fixed)
+            combined = np.char.add(np.char.add(_gt_text(gt_values), ":"), _ds_text(ds_values))
+            for start in range(0, n_samples, SAMPLE_CHUNK_ROWS):
+                chunk = combined[start:start + SAMPLE_CHUNK_ROWS]
+                handle.write("\t" + "\t".join(chunk.tolist()))
             handle.write("\n")
 
 
@@ -574,6 +645,42 @@ def convert_matrix(kind: str, matrix_path: Path, blocks: Dict[str, BlockInfo],
     log(f"{kind}: wrote " + ", ".join(str(path) for path in outputs))
 
 
+def convert_merged(gt_path: Path, dosage_path: Path,
+                   blocks: Dict[str, BlockInfo], args: argparse.Namespace,
+                   base: str, mode: str, cohort: str) -> None:
+    """Merge both matrices into one GT:DS VCF over the union of blocks."""
+    gt_frame, gt_samples, gt_block_ids = read_matrix(gt_path, "gt", blocks)
+    ds_frame, ds_samples, ds_block_ids = read_matrix(dosage_path, "dosage", blocks)
+    if list(gt_samples) != list(ds_samples):
+        fail(f"{gt_path} and {dosage_path} must list the same sample ids in "
+             f"the same order to merge into one GT:DS VCF "
+             f"({len(gt_samples)} vs {len(ds_samples)} sample(s)).")
+
+    gt_kept, gt_dropped = select_blocks(gt_frame, gt_block_ids,
+                                        args.drop_zero_or_na_blocks,
+                                        args.min_non_na, args.min_carrier_sum)
+    ds_kept, ds_dropped = select_blocks(ds_frame, ds_block_ids,
+                                        args.drop_zero_or_na_blocks,
+                                        args.min_non_na, args.min_carrier_sum)
+    gt_set = set(gt_kept)
+    union = list(gt_kept) + [block_id for block_id in ds_kept
+                             if block_id not in gt_set]
+    records, chrom_order = build_records(union, blocks, args.pos_mode)
+
+    core = Path(f"{base}.gt_ds")
+    vcf_path = Path(f"{core}.vcf")
+    write_merged_vcf(vcf_path, gt_samples, records, gt_frame, ds_frame,
+                     chrom_order, cohort, set(gt_kept), set(ds_kept))
+    outputs = compress_and_index(vcf_path, core, mode)
+
+    log(f"merged: converted {len(records)} block(s) x {len(gt_samples)} sample(s) (cohort {cohort}).")
+    if gt_dropped:
+        log(f"merged: gt dropped {len(gt_dropped)} block(s): {', '.join(gt_dropped)}")
+    if ds_dropped:
+        log(f"merged: dosage dropped {len(ds_dropped)} block(s): {', '.join(ds_dropped)}")
+    log("merged: wrote " + ", ".join(str(path) for path in outputs))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     if not args.dosage_tsv and not args.gt_tsv:
@@ -596,10 +703,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     Path(base).parent.mkdir(parents=True, exist_ok=True)
 
-    for kind, raw_path in (("dosage", args.dosage_tsv),
-                           ("gt", args.gt_tsv)):
-        if raw_path:
-            convert_matrix(kind, Path(raw_path), blocks, args, base, mode, cohort)
+    if args.gt_tsv and args.dosage_tsv:
+        convert_merged(Path(args.gt_tsv), Path(args.dosage_tsv), blocks, args, base, mode, cohort)
+    else:
+        for kind, raw_path in (("dosage", args.dosage_tsv), ("gt", args.gt_tsv)):
+            if raw_path:
+                convert_matrix(kind, Path(raw_path), blocks, args, base, mode, cohort)
     return 0
 
 
